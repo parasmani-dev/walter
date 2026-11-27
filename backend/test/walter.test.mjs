@@ -341,7 +341,7 @@ test('local CLI starts on loopback without hosted credentials and rejects foreig
   const dataDir = await mkdtemp(join(tmpdir(), 'walter-local-'));
   const server = spawn(process.execPath, [join(import.meta.dirname, '..', 'src', 'index.mjs'), '--local'], {
     env: { ...process.env, PORT:'0', WALTER_DATA_DIR:dataDir, WALTER_PUBLIC_ORIGIN:'', WALTER_PASSWORD:'',
-      WALTER_UPGRADE_IMAGE:'', WALTER_UPGRADE_REPOSITORIES:'', WALTER_FIX_REPOSITORIES:'' },
+      WALTER_UPGRADE_IMAGE:'', WALTER_UPGRADE_REPOSITORIES:'', WALTER_FIX_REPOSITORIES:'', WALTER_WATCH_REPOSITORY:'' },
     stdio:['ignore','pipe','pipe'], windowsHide:true
   });
   const closed = once(server, 'close');
@@ -365,6 +365,67 @@ test('local CLI starts on loopback without hosted credentials and rejects foreig
   const folder = await fetch(url + '/scan', {method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({repositoryPath:'.'})});
   assert.equal(folder.status, 400);
+});
+
+test('local main watcher scans a new pinned commit once and resumes from saved history', async t => {
+  const first = 'a'.repeat(40), next = 'b'.repeat(40), last = 'c'.repeat(40);
+  const requested = [];
+  let head = first, wrongArchive = false;
+  const options = {local:true, allowFolderScans:false, watchInterval:100,
+    async fetchMainRef(url, init) {
+      assert.equal(url, 'https://api.github.com/repos/owner/watched/git/ref/heads/main');
+      assert.equal(init.redirect, 'error');
+      assert.equal(init.headers.Authorization, undefined);
+      return Response.json({ref:'refs/heads/main', object:{type:'commit', sha:head}});
+    },
+    async fetchSource(url) {
+      const ref = url.split('/').at(-1);
+      requested.push(ref);
+      const commit = ref === 'HEAD' ? first : wrongArchive ? next : ref;
+      return new Response(tar([['pax_global_header', 'g', '52 comment=' + commit + '\n'],
+        ['repo/app.js', '0', 'export const example = true;']]));
+    }
+  };
+  const f = await fixture(t, options);
+  const initial = await f.scan({repositoryUrl:'owner/watched'});
+  assert.equal(initial.status, 'COMPLETED', initial.error);
+  assert.equal(initial.result.jsonReport.scanMetadata.commitSha, first);
+  assert.deepEqual(await (await fetch(f.url + '/watch')).json(), {enabled:false});
+  async function until(match) {
+    for (let i = 0; i < 100; i++) {
+      const state = await (await fetch(f.url + '/watch')).json();
+      if (match(state)) return state;
+      await new Promise(resolve => setTimeout(resolve, 30));
+    }
+    assert.fail('Automatic regression did not reach the expected state.');
+  }
+  await f.stop();
+  options.watchRepository = 'owner/watched';
+  await f.start();
+  await until(state => state.status === 'CURRENT');
+  assert.deepEqual(requested, ['HEAD']);
+  head = next;
+  const completed = await until(state => state.job?.status === 'COMPLETED');
+  const job = await (await fetch(f.url + '/scan/' + completed.job.id)).json();
+  assert.equal(job.result.jsonReport.scanMetadata.mode, 'regression');
+  assert.equal(job.result.jsonReport.scanMetadata.commitSha, next);
+  assert.equal(completed.job.gate, 'PASSED');
+  await f.stop();
+  await f.start();
+  await until(state => state.status === 'CURRENT');
+  assert.deepEqual(requested, ['HEAD', next]);
+
+  wrongArchive = true;
+  head = last;
+  const failed = await until(state => state.job?.status === 'FAILED');
+  const wrongJob = await (await fetch(f.url + '/scan/' + failed.job.id)).json();
+  assert.match(wrongJob.error, /did not match the watched commit/);
+  await f.stop();
+  wrongArchive = false;
+  await f.start();
+  const retried = await until(state => state.job?.status === 'COMPLETED');
+  assert.equal(retried.job.commit, last);
+  assert.ok(requested.filter(ref => ref === last).length >= 2);
 });
 
 test('an uncertain scan holds the prior finding through restart and a completed absence resolves it', async t => {

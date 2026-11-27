@@ -217,9 +217,11 @@ export async function readUpgradeSource(url, commit, fetchSource = fetch) {
   return source.project;
 }
 
-export async function readSource(input, config) {
-  const source = input.repositoryUrl ? await remoteSnapshot(input.repositoryUrl, config.fetchSource ?? fetch)
+export async function readSource(input, config, commit) {
+  const source = input.repositoryUrl ? await remoteSnapshot(input.repositoryUrl, config.fetchSource ?? fetch, commit)
     : await localSnapshot(input, config);
+  if (commit && source.commitSha !== commit)
+    throw new InputError('The source archive did not match the watched commit.', 'SOURCE_UNAVAILABLE');
   const comparePaths = (a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
   source.files.sort(comparePaths);
   source.dependencyLocks.sort(comparePaths);

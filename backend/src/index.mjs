@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { normalizeInput, readSource, InputError } from './source.mjs';
 import { analyzeSnapshot } from './scan-worker.mjs';
-import { buildReport } from './report.mjs';
+import { buildReport, lastScannedRevision } from './report.mjs';
 import { createRemediation, RemediationError } from './remediation.mjs';
 import { checkAdvisories } from './advisories.mjs';
 import { evaluateGate, toSarif } from './quality.mjs';
@@ -14,6 +14,7 @@ import { toCycloneDx } from './sbom.mjs';
 import { scanGitHistory } from './git-history.mjs';
 import { eligibleUpgrade, UpgradeError, validateUpgrade } from './dependency-upgrades.mjs';
 import { dockerUpgradeRunner } from './upgrade-runner.mjs';
+import { createMainWatcher } from './regression-watch.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const assets = new Map([
@@ -73,8 +74,8 @@ export function createWalter(options = {}) {
   }
   const jobs = new Map();
   let queued = 0, tail = Promise.resolve();
-  function enqueue(input) {
-    const job = { id: randomUUID(), ...input, status: 'PENDING', progress: 'Queued' };
+  function enqueue(input, watchedCommit) {
+    const job = { id: randomUUID(), ...input, ...(watchedCommit ? {watchedCommit} : {}), status: 'PENDING', progress: 'Queued' };
     // Only completed jobs can be evicted. In-flight work is limited at admission.
     for (const [id, old] of jobs) {
       if (jobs.size < 24) break;
@@ -87,7 +88,7 @@ export function createWalter(options = {}) {
       try {
         job.status = 'RUNNING';
         job.progress = 'Reading repository';
-        const source = await readSource(input, config);
+        const source = await readSource(input, config, watchedCommit);
         job.fileTree = fileTree(source.paths);
         job.progress = 'Checking source, configuration and dependencies';
         const inspected = await analyzeSnapshot({ files: source.files, paths: source.paths, unread: source.unread,
@@ -133,7 +134,16 @@ export function createWalter(options = {}) {
     return job.id;
   }
 
-  return createServer(async (req, res) => {
+  const watchedInput = config.local && config.watchRepository ?
+    normalizeInput({repositoryUrl:config.watchRepository, mode:'regression'}) : null;
+  const watcher = watchedInput ? createMainWatcher({
+    repositoryUrl: watchedInput.repositoryUrl,
+    lastRevision: () => lastScannedRevision(config.dataDir, watchedInput.repositoryUrl),
+    enqueue: commit => queued === 0 ? enqueue(watchedInput, commit) : null,
+    fetchGitHub: config.fetchMainRef,
+    interval: config.watchInterval
+  }) : null;
+  const server = createServer(async (req, res) => {
     const json = (code, data) => {
       res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(data));
@@ -155,6 +165,15 @@ export function createWalter(options = {}) {
           res.setHeader('WWW-Authenticate', 'Basic realm="Walter", charset="UTF-8"');
           return json(401, { error: 'Authentication required.' });
         }
+      }
+      if (req.method === 'GET' && path === '/watch') {
+        if (!watcher) return json(200, {enabled:false});
+        const job = jobs.get(watcher.state.jobId);
+        const completed = job?.status === 'COMPLETED';
+        return json(200, {enabled:true, ...watcher.state, job:job ? {
+          id:job.id, commit:job.watchedCommit, status:job.status,
+          gate:completed ? evaluateGate(job.result.jsonReport, {commit:job.watchedCommit}).status : undefined
+        } : null});
       }
       if (req.method === 'POST' && path === '/scan') {
         if (req.headers['content-type']?.split(';')[0].trim() !== 'application/json') return json(415, { error: 'Use application/json.' });
@@ -258,6 +277,11 @@ export function createWalter(options = {}) {
       json(error instanceof InputError ? 400 : 500, { error: error instanceof InputError ? error.message : 'Request failed.' });
     }
   });
+  if (watcher) {
+    server.once('listening', watcher.start);
+    server.once('close', watcher.stop);
+  }
+  return server;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
@@ -270,6 +294,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const dataDir = process.env.WALTER_DATA_DIR || (local ? resolve(root, '.walter-data') : null);
   if (!dataDir) throw new Error('Set WALTER_DATA_DIR to a writable persistent directory.');
   const server = createWalter({ local, dataDir, publicOrigin: process.env.WALTER_PUBLIC_ORIGIN, password: process.env.WALTER_PASSWORD,
+    watchRepository: process.env.WALTER_WATCH_REPOSITORY,
     advisoryLookup: process.env.WALTER_ADVISORY_LOOKUP === '1',
     branchProtection: process.env.WALTER_BRANCH_PROTECTION === '1',
     upgrades: {repositories:process.env.WALTER_UPGRADE_REPOSITORIES, runTests:dockerUpgradeRunner(process.env.WALTER_UPGRADE_IMAGE)},

@@ -13,6 +13,7 @@ const files = ['backend/src/index.mjs', 'backend/src/source.mjs', 'backend/src/c
   'backend/src/yaml-blocks.mjs', 'backend/src/infrastructure.mjs', 'backend/src/jsx.mjs', 'backend/src/regexp.mjs',
   'backend/src/branch-protection.mjs', 'backend/src/dependency-locks.mjs', 'backend/src/sbom.mjs', 'backend/src/git-history.mjs',
   'backend/src/dependency-upgrades.mjs', 'backend/src/upgrade-runner.mjs', 'backend/src/upgrade-sandbox.mjs',
+  'backend/src/regression-watch.mjs',
   'frontend/index.html', 'frontend/app.js', 'frontend/style.css', 'frontend/public/logo.png'];
 for (const file of files) {
   if (/\.(?:mjs|js)$/.test(file)) execFileSync(process.execPath, ['--check', join(root, file)], { stdio: 'inherit' });

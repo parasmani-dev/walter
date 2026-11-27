@@ -126,16 +126,30 @@ function matchHistory(findings, entries, identities) {
   return matches;
 }
 
+function historyPath(dataDir, identity, mode) {
+  const scope = mode === 'dependencies' ? mode : 'full';
+  const key = createHash('sha256').update(JSON.stringify([identity, scope])).digest('hex');
+  return join(dataDir, key + '.json');
+}
+
+export async function lastScannedRevision(dataDir, identity) {
+  try {
+    const saved = JSON.parse(await readFile(historyPath(dataDir, identity, 'full'), 'utf8'));
+    return saved.lastScan?.revision ?? saved.trend?.at(-1)?.revision ?? null;
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
 export async function buildReport(source, mode, inspected, dataDir) {
   const { findings, inventory } = inspected;
   for (const f of findings) {
     validate(f, source.paths);
     if (f.verification?.verdict !== 'VERIFIED' || !f.verification.trace.length) throw new Error('Missing verified evidence.');
   }
-  const scope = mode === 'dependencies' ? mode : 'full';
-  const key = createHash('sha256').update(JSON.stringify([source.identity, scope])).digest('hex');
   await mkdir(dataDir, { recursive: true, mode: 0o700 });
-  const file = join(dataDir, key + '.json');
+  const file = historyPath(dataDir, source.identity, mode);
   let previous = { version: 1, entries: [], trend: [] };
   try { previous = JSON.parse(await readFile(file, 'utf8')); }
   catch (error) { if (error.code !== 'ENOENT') throw new Error('Cannot read local scan history.'); }

@@ -233,6 +233,31 @@ async function request(path, options) {
   if (!response.ok) throw new Error(data.error || 'Request failed.');
   return data;
 }
+
+async function refreshWatch() {
+  const panel = el('watch-panel');
+  const status = el('watch-status');
+  try {
+    const watch = await request('/watch');
+    if (!watch.enabled) { panel.hidden = true; return; }
+    panel.hidden = false;
+    const repo = watch.repositoryUrl.slice('https://github.com/'.length);
+    const latest = watch.job;
+    const detail = watch.status === 'UNAVAILABLE' ? 'Automatic check unavailable. Walter will retry.' :
+      latest ? 'Last automatic scan ' + latest.commit.slice(0,7) + ' · ' + (latest.gate ?? latest.status).toLowerCase() :
+        watch.status === 'CURRENT' ? 'Saved scan is current at ' + watch.commit.slice(0,7) : 'Waiting for the next check.';
+    status.textContent = 'Watching ' + repo + ' on main · ' + detail;
+    const open = el('watch-report');
+    open.hidden = latest?.status !== 'COMPLETED';
+    open.onclick = async () => {
+      try { render(await request('/scan/' + latest.id)); }
+      catch (error) { status.textContent = error.message; }
+    };
+  } catch { status.textContent = 'Automatic scan status is temporarily unavailable.'; }
+  setTimeout(refreshWatch, 15_000);
+}
+
+void refreshWatch();
 el('mode').addEventListener('change', () => { el('history-option').hidden = el('mode').value === 'dependencies'; });
 el('scan-form').addEventListener('submit', async event => {
   event.preventDefault();

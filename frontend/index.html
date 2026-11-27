@@ -15,6 +15,10 @@
     <section id="setup">
       <h1>Scan a repository</h1>
       <p>Inspect source code, review dependencies, and see which findings have returned since your last scan.</p>
+      <section id="watch-panel" class="panel" hidden>
+        <p id="watch-status" role="status"></p>
+        <button type="button" id="watch-report" hidden>Open latest automatic scan</button>
+      </section>
       <form id="scan-form">
         <label for="repository">Public GitHub repository</label>
         <input id="repository" type="text" placeholder="owner/repository" required autocomplete="off" spellcheck="false" aria-describedby="source-help">

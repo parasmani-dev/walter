@@ -10,6 +10,8 @@ Press `Ctrl+C` to stop a foreground run. Start it again with the same command to
 
 Local mode reads `.env.local` at startup. Set `WALTER_ADVISORY_LOOKUP=1` there to check locked public package versions against OSV on each scan.
 
+Set `WALTER_WATCH_REPOSITORY=owner/repository` in `.env.local` to enable automatic regression scans for a public GitHub repository. The watcher needs no API key. Walter checks `main` on startup and every five minutes while the local process is running. It compares the current head with the saved scan and queues a regression for a new head. If several commits arrive between checks, Walter scans the latest head. The home page shows the watcher and its latest scan report.
+
 ## Deploy
 
 Walter is a single-instance web service. Users open the deployment's HTTPS URL, sign in as `walter` with the configured password, and submit a public GitHub repository. The server scans the default branch and stores comparison history on its persistent disk.
