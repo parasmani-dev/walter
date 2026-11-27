@@ -1,0 +1,17 @@
+**
+!backend/
+!backend/src/
+!backend/src/*.mjs
+!backend/test/
+!backend/test/*.mjs
+!package.json
+!backend/package*.json
+!frontend/
+!frontend/index.html
+!frontend/app.js
+!frontend/package*.json
+!frontend/style.css
+!frontend/public/
+!frontend/public/logo.png
+!scripts/
+!scripts/build.mjs

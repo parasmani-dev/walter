@@ -1,24 +1,61 @@
 <!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <link rel="icon" type="image/png" href="/favicon.png?v=2" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Walter - Security Agent</title>
-    <!-- Aggressive Service Worker killer to prevent old 'Campus OS' cache from hijacking localhost -->
-    <script>
-      if ('serviceWorker' in navigator) {
-        navigator.serviceWorker.getRegistrations().then(function(registrations) {
-          for(let registration of registrations) {
-            registration.unregister();
-            console.log('Unregistered ghost service worker');
-          } 
-        });
-      }
-    </script>
-  </head>
-  <body>
-    <div id="root"></div>
-    <script type="module" src="/src/main.tsx"></script>
-  </body>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#14141a">
+  <title>Walter · Repository security</title>
+  <link rel="icon" href="/logo.png">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header><a href="/" class="brand"><img src="/logo.png" alt="" width="43" height="43"> Walter</a><span>Repository security</span></header>
+  <main>
+    <section id="setup">
+      <h1>Scan a repository</h1>
+      <p>Inspect source code, review dependencies, and see which findings have returned since your last scan.</p>
+      <form id="scan-form">
+        <label for="repository">Public GitHub repository</label>
+        <input id="repository" type="text" placeholder="owner/repository" required autocomplete="off" spellcheck="false" aria-describedby="source-help">
+        <small id="source-help">Enter owner/repository or its HTTPS URL. Walter scans the default branch.</small>
+        <label for="mode">Scan mode</label>
+        <select id="mode">
+          <option value="full">Full security scan</option><option value="dependencies">Dependency check</option><option value="regression">Regression check</option>
+        </select>
+        <label id="history-option"><input type="checkbox" id="scan-git-history"> Check the last 10 commits for exposed credentials</label>
+        <button class="primary" type="submit">Start scan <span aria-hidden="true">→</span></button>
+      </form>
+    </section>
+    <section id="progress" hidden><h1>Scan in progress</h1><p id="activity" role="status">Queuing scan…</p><progress aria-label="Scan in progress"></progress></section>
+    <section id="error-panel" hidden><h1>Scan interrupted</h1><p id="problem" role="alert"></p><button class="again">Back to scan</button></section>
+    <section id="results" hidden>
+      <div class="report-heading"><div><h1 tabindex="-1">Scan report</h1><p id="repository-info"></p></div><div class="actions"><button id="print">Print</button><button class="again primary">New scan</button></div></div>
+      <div id="overview" class="overview"></div>
+      <section class="panel"><h2>Findings</h2><div id="findings"></div></section>
+      <details id="git-history-panel" class="panel" hidden><summary>Git history credential scan</summary><p id="git-history-status"></p><div id="git-history-findings"></div></details>
+      <section id="review-panel" class="panel" hidden><h2>Needs review</h2><div id="review"></div></section>
+      <details id="dismissed-panel" class="panel" hidden><summary>Dismissed candidates</summary><div id="dismissed"></div></details>
+      <details class="panel"><summary>Scan coverage</summary><p id="coverage-summary"></p><p id="branch-protection" hidden></p><ul id="coverage"></ul></details>
+      <details class="panel"><summary>Dependency inventory</summary><p id="locked-inventory"></p><ul id="locked-issues" hidden></ul><p id="advisory-status"></p><ul id="inventory"></ul></details>
+      <details class="panel"><summary>Score history</summary><ol id="trend"></ol></details>
+      <details class="panel"><summary>Repository files</summary><pre id="tree"></pre></details>
+      <p id="validation"></p>
+      <div class="actions"><button id="save-json">Download JSON</button><button id="save-md">Download Markdown</button><a id="save-sarif" class="button" download="walter-report.sarif" hidden>Download SARIF</a><a id="save-sbom" class="button" download="walter-bom.cdx.json">Download CycloneDX SBOM</a></div>
+    </section>
+  </main>
+  <dialog id="draft-dialog" aria-labelledby="draft-title">
+    <form id="draft-form" method="dialog" autocomplete="off">
+      <h2 id="draft-title">Open a draft pull request</h2>
+      <p id="draft-change"></p>
+      <label for="draft-token">Your GitHub token</label>
+      <input id="draft-token" type="password" required maxlength="512" autocomplete="off" spellcheck="false" aria-describedby="draft-token-help" autofocus>
+      <small id="draft-token-help">Use a token with Contents and Pull requests write access to this repository. Walter uses it for this request and clears the field.</small>
+      <div class="actions">
+        <button id="draft-cancel" type="button">Cancel</button>
+        <button class="primary" type="submit">Open draft PR</button>
+      </div>
+    </form>
+  </dialog>
+</body>
 </html>

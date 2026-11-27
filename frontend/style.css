@@ -1,0 +1,35 @@
+:root { color-scheme: dark; font-family: Inter, "Segoe UI", system-ui, sans-serif; color: #f5f4fc; background: #121218; }
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; background: radial-gradient(ellipse at 72% 0%, #31253e 0, transparent 48rem); }
+header { padding: 18px max(6vw, 20px); display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #403848; color: #c6bdcf; }
+.brand { display: inline-flex; align-items: center; gap: .65rem; font-size: 1.6rem; font-weight: 750; color: #fff; text-decoration: none; }
+.brand img { object-fit: contain; border-radius: 8px; }
+main { max-width: 1000px; margin: 0 auto; padding: clamp(40px, 8vw, 88px) 20px; }
+#setup, #progress, #error-panel { max-width: 710px; margin: 0 auto; }
+h1 { font-size: clamp(2.2rem, 6vw, 4.2rem); letter-spacing: -.06em; line-height: 1.02; margin: 0; }
+h2 { margin: 0 0 1rem; font-size: 1.35rem; }
+p, small { color: #c5bfd0; line-height: 1.6; overflow-wrap: anywhere; }
+#setup > p { font-size: 1.12rem; max-width: 58ch; margin: 1.2rem 0 2.4rem; }
+form, .panel, .metric { background: #1c1b23; border: 1px solid #413a49; border-radius: 16px; padding: clamp(16px, 4vw, 30px); }
+form { display: grid; gap: .7rem; }
+fieldset { margin: 0 0 .8rem; padding: 0; border: 0; display: flex; flex-wrap: wrap; gap: 1rem; }
+legend, form > label { font-weight: 650; } legend { margin-bottom: .8rem; } input { accent-color: #b798ff; }
+input[type=text], input[type=password], select, button, a.button { font: inherit; border: 1px solid #52485d; border-radius: 8px; }
+input[type=text], input[type=password], select { padding: .85rem; background: #131218; color: #f4efff; width: 100%; }
+small { margin-bottom: .6rem; }
+button, a.button { cursor: pointer; padding: .7rem 1.1rem; background: #24202e; color: white; font-weight: 650; }
+a.button { text-decoration: none; }
+button:hover, a.button:hover { border-color: #b490ee; } button.primary { background: #c5a7ff; color: #211432; border-color: transparent; }
+button.primary:hover { background: #d7c2ff; } form button { margin-top: 1rem; } form button span { margin-left: .5rem; }
+:focus-visible { outline: 3px solid #d4baff; outline-offset: 3px; }
+.report-heading, .actions { display: flex; align-items: center; justify-content: space-between; gap: .6rem; flex-wrap: wrap; }
+.actions { justify-content: flex-start; } .overview { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px,1fr)); gap: 10px; margin: 1.25rem 0; }
+.metric { padding: 1rem; } .metric strong { display: block; color: #d4bcff; font-size: 1.8rem; } .metric span, .meta { color: #c6bdcf; font-size: .87rem; }
+.panel { margin: .8rem 0; } summary { cursor: pointer; font-weight: 600; overflow-wrap: anywhere; }
+.finding { border-top: 1px solid #403747; padding: .85rem 0; } .finding p { margin: .45rem 0; }
+li { overflow-wrap: anywhere; margin: .4rem 0; } pre { white-space: pre; overflow: auto; max-height: 24rem; }
+progress { width: 100%; accent-color: #c5a7ff; }
+dialog { width: min(32rem, calc(100% - 2rem)); padding: 0; border: 0; border-radius: 16px; background: #1c1b23; color: #f5f4fc; }
+dialog::backdrop { background: rgb(0 0 0 / 70%); }
+dialog h2, dialog p { margin: 0; }
+@media print { :root, body, .metric, .panel { color-scheme: light; color: black; background: white; } header, .actions { display: none; } p, .meta, .metric span, .metric strong { color: #222; } main { padding: 0; } }

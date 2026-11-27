@@ -1,0 +1,15 @@
+{
+  "name": "walter",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node backend/src/index.mjs",
+    "start:local": "node backend/src/index.mjs --local",
+    "build": "node scripts/build.mjs",
+    "test": "node --test backend/test/walter.test.mjs"
+  }
+}

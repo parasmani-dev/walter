@@ -1,32 +1,15 @@
 {
-  "name": "frontend",
+  "name": "walter-frontend",
+  "version": "1.0.0",
   "private": true,
-  "version": "0.0.0",
   "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
-    "dev": "vite",
-    "build": "tsc -b && vite build",
-    "lint": "oxlint",
-    "preview": "vite preview"
-  },
-  "dependencies": {
-    "@tailwindcss/vite": "^4.3.2",
-    "axios": "^1.18.1",
-    "framer-motion": "^12.42.2",
-    "lucide-react": "^1.23.0",
-    "react": "^19.2.7",
-    "react-dom": "^19.2.7",
-    "react-force-graph-2d": "^1.29.1",
-    "recharts": "^3.9.2",
-    "tailwindcss": "^4.3.2"
-  },
-  "devDependencies": {
-    "@types/node": "^24.13.2",
-    "@types/react": "^19.2.17",
-    "@types/react-dom": "^19.2.3",
-    "@vitejs/plugin-react": "^6.0.3",
-    "oxlint": "^1.71.0",
-    "typescript": "~6.0.2",
-    "vite": "^8.1.1"
+    "dev": "node ../backend/src/index.mjs",
+    "preview": "node ../dist/backend/src/index.mjs",
+    "build": "node ../scripts/build.mjs",
+    "lint": "node --check app.js"
   }
 }
