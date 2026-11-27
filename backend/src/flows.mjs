@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { decide, verifyArgument, stepBudget } from './verification.mjs';
+import { regularExpressionAt } from './regexp.mjs';
 
 const lexer = /\/\*[\s\S]*?(?:\*\/|$)|\/\/[^\n]*|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\x60(?:\\[\s\S]|[^\x60\\])*\x60|[A-Za-z_$][\w$]*|\d+|=>|===|==|!==|!=|\|\|=|&&=|\?\?=|[+*/%&|^-]=|\?\.|\r?\n|[^\s]/g;
 const identifier = /^[A-Za-z_$][\w$]*$/;
@@ -7,16 +8,22 @@ const literal = /^(?:["']|[0-9]|true$|false$|null$)/;
 const requestFields = new Set(['query', 'params', 'headers', 'body']);
 const sinks = new Set(['send', 'exec', 'eval', 'query']);
 const compoundWrites = new Set(['||=', '&&=', '??=', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=']);
+const regexpStarts = new Set(['', '=', '=>', '(', '[', '{', ',', ':', '?', '!', ';', 'return', 'throw', 'yield', 'case']);
 const limit = 256;
+const groupedAssignmentLimit = 2048;
 
 export function tokenize(text) {
   const tokens = [], comments = [], literalOffsets = new Set();
+  const scan = new RegExp(lexer);
   let line = 1;
-  for (const match of text.matchAll(lexer)) {
-    const word = match[0];
+  for (let match; (match = scan.exec(text));) {
+    const regexp = match[0] === '/' && regexpStarts.has(tokens.at(-1)?.word ?? '') &&
+      !['.', '?.'].includes(tokens.at(-2)?.word) ? regularExpressionAt(text, match.index) : null;
+    const word = regexp ?? match[0];
+    if (regexp) scan.lastIndex = match.index + word.length;
     if (word.startsWith('//') || word.startsWith('/*')) comments.push([match.index, match.index + word.length]);
     else if (!word.endsWith('\n')) {
-      tokens.push({ word, line });
+      tokens.push(regexp ? { word, line, regexp: true } : { word, line });
       if (/^["']/.test(word)) literalOffsets.add(match.index + 1);
     }
     if (tokens.length > 250000) throw new Error('Source file exceeds the analysis token limit.');
@@ -124,6 +131,7 @@ export function inspectFlows(tokens, emit, gap) {
   const parameters = new Map();
   const { branches, pairs } = simpleBranches(tokens), pending = new Map();
   const projectedBindings = new Set();
+  let extraAssignmentBudget = tokens.length;
   const w = i => tokens[i]?.word;
   const destructuredRhs = i => w(i-1) === '=' && ['}', ']'].includes(w(i-2));
   const usesRequest = tokens.some((t, i) => (t.word === 'req' && (['.', '?.', '['].includes(w(i+1)) || destructuredRhs(i))) ||
@@ -144,7 +152,7 @@ export function inspectFlows(tokens, emit, gap) {
     if (next === end) {
       if (direct) return { kind: 'source', action: 'Read request property', line, source: direct, hint: direct };
       if (bindings.has(word)) return bindings.get(word);
-      if (literal.test(word) || (next > start + 1 && hint))
+      if (literal.test(word) || tokens[start]?.regexp || (next > start + 1 && hint))
         return { kind: 'clean', action: 'Check reaching literal or unrelated property', line, hint };
     }
     const helper = helpers.get(word);
@@ -173,15 +181,21 @@ export function inspectFlows(tokens, emit, gap) {
     bindings.set(name, value);
   }
   function assignmentEnd(start) {
-    let end = start, parens = 0;
-    while (end < tokens.length && end < start+limit) {
-      if (!parens && ([';', '}', ','].includes(w(end)) ||
-          (end > start && tokens[end].line > tokens[end-1].line && w(end-1) !== '.'))) break;
-      if (w(end) === '(') parens++;
-      if (w(end) === ')') { if (!parens) break; parens--; }
-      end++;
+    let end = start, parts = 0;
+    // Balanced groups provide exact boundaries even when they contain a long callback or object.
+    while (end < tokens.length && parts < limit) {
+      if ([';', '}', ']', ')', ','].includes(w(end)) ||
+          (end > start && tokens[end].line > tokens[end-1].line && w(end-1) !== '.')) break;
+      const close = pairs.get(end);
+      if ((close === undefined && ['(', '[', '{'].includes(w(end))) || (close ?? end) - start >= groupedAssignmentLimit)
+        return { end: Math.min(tokens.length, start+limit), incomplete: true };
+      end = (close ?? end) + 1;
+      parts++;
     }
-    return end;
+    const extra = Math.max(0, end-start-limit);
+    if (parts === limit || extra > extraAssignmentBudget) return { end: Math.min(end, start+limit), incomplete: true };
+    extraAssignmentBudget -= extra;
+    return { end, incomplete: false };
   }
   function leaveScope() {
     const scope = scopes.pop(), writes = new Map();
@@ -219,8 +233,9 @@ export function inspectFlows(tokens, emit, gap) {
       const close = pairs.get(i+1);
       if (close !== undefined && close-i <= limit && w(close+1) === '=') {
         const fields = readBindingPattern(w, i+1, close);
-        const start = close+2, end = assignmentEnd(start);
-        if (fields && end > start && end < start+limit) {
+        const start = close+2;
+        const {end, incomplete} = assignmentEnd(start);
+        if (fields && end > start && !incomplete) {
           const root = w(start) === 'req' && end === start+1 && isRequest();
           const rhs = root ? null : expression(start, end);
           for (const {name, field} of fields) {
@@ -263,17 +278,22 @@ export function inspectFlows(tokens, emit, gap) {
       bind(word, { kind: 'clean', action: 'Read uninitialized local binding', line, hint: bindings.get(word)?.hint }, true);
     }
     if (identifier.test(word) && (operator === '=' || compoundWrites.has(operator)) && !['.', '?.'].includes(w(i-1))) {
-      const end = assignmentEnd(i+2);
+      const {end, incomplete} = assignmentEnd(i+2);
       const declared = ['const', 'let', 'var'].includes(w(i-1));
       const input = expression(i+2, end);
-      if (end === i+2+limit) gap('Assignment exceeds the supported analysis boundary.');
+      if (incomplete) gap('Assignment exceeds the supported analysis boundary.');
       const hint = input.hint ?? (!declared ? bindings.get(word)?.hint : null);
       const controlled = w(i-1) === ')' || w(i-1) === 'else';
-      bind(word, controlled || operator !== '=' ? { kind: 'unknown', hint, line, action: 'Inspect conditional or compound assignment',
-        reason: 'The assignment depends on unsupported control or operator behavior.' } :
-        { kind: 'link', input, hint, line, action: 'Read reaching assignment' }, declared);
+      let value;
+      if (incomplete) value = { kind:'unknown', hint, line, action:'Check assignment boundaries',
+        reason:'The assignment could not be read within the analysis limit.' };
+      else if (controlled || operator !== '=') value = { kind:'unknown', hint, line, action:'Inspect conditional or compound assignment',
+        reason:'The assignment depends on unsupported control or operator behavior.' };
+      else value = { kind:'link', input, hint, line, action:'Read reaching assignment' };
+      bind(word, value, declared);
     }
-    if (!sinks.has(word) || w(i+1) !== '(' || (word === 'send' && !(w(i-1) === '.' && w(i-2) === 'res'))) continue;
+    if (!sinks.has(word) || w(i+1) !== '(' || (word === 'send' && !(w(i-1) === '.' && w(i-2) === 'res')) ||
+        (word === 'exec' && ['.', '?.'].includes(w(i-1)) && tokens[i-2]?.regexp)) continue;
     const sink = word === 'send' ? 'res.send' : word;
     let end = i+2, start = end, depth = 0;
     const args = [];

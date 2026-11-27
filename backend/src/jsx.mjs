@@ -1,5 +1,6 @@
+import { regularExpressionAt } from './regexp.mjs';
+
 const jsAtom = /\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\x60(?:\\[\s\S]|[^\x60\\])*\x60|[A-Za-z_$][\w$]*|=>|\?\.|\s+|./y;
-const regularExpression = /\/(?:\\.|[(]?[^/[\r\n\\]|\[(?:\\.|[^\]\\\r\n])*\])+\/[a-z]*/iy;
 const name = /[A-Za-z_$][\w$:-]*(?:\.[A-Za-z_$][\w$-]*)*/y;
 const starters = new Set(['', '(', '[', '{', '=', '=>', ',', ':', '?', '!', ';', '|', '&', 'return', 'yield', 'default']);
 const blank = text => text.replace(/[^\r\n]/g, ' ');
@@ -58,7 +59,8 @@ export function projectJsx(source, typescript = false) {
         previous = 'value';
         continue;
       }
-      const regex = starters.has(previous) && starts('/') && !starts('//') && !starts('/*') ? read(regularExpression) : null;
+      const regex = starters.has(previous) && starts('/') && !starts('//') && !starts('/*') ? regularExpressionAt(source, offset) : null;
+      if (regex) offset += regex.length;
       const token = regex ?? read(jsAtom);
       if (!token) throw new ProjectionError('The JSX source contains unsupported characters.', start);
       parts.push(token);

@@ -1067,6 +1067,30 @@ test('static request destructuring preserves aliases and scope and reports unsup
     gap.reasons.includes('A destructured request binding needs review.')));
 });
 
+test('balanced assignments stay covered and RegExp execution is distinct from command execution', async t => {
+  const f = await fixture(t);
+  const callback = 'readFixture(); '.repeat(105);
+  await writeFile(join(f.scanRoot, 'covered.js'), [
+    'const queue = schedule(() => { ' + callback + ' });',
+    'const match = /^https:\\/\\/[a-z]+$/i.exec(req.query.url);',
+    'const ratio = 12 / 3 / 2;',
+    'childProcess.exec(req.body.command);'
+  ].join('\n'));
+  await writeFile(join(f.scanRoot, 'mixed.js'), [
+    'const result = schedule(() => { ' + callback + ' }, req.body.name);',
+    'res.send(result);'
+  ].join('\n'));
+  await writeFile(join(f.scanRoot, 'over-limit.js'), 'const result = schedule(() => { ' + callback.repeat(6) + ' });');
+  const job = await f.scan();
+  assert.equal(job.status, 'COMPLETED', job.error);
+  const {findings, coverage, candidateDecisions} = job.result.jsonReport;
+  assert.deepEqual(findings.map(({finding}) => [finding.filePath, finding.lineNumber, finding.sink]), [['covered.js',4,'exec']]);
+  assert.deepEqual(coverage.find(row => row.filePath === 'covered.js').gaps, []);
+  assert.equal(candidateDecisions.find(candidate => candidate.filePath === 'mixed.js').verdict, 'NEEDS_REVIEW');
+  assert.ok(coverage.find(row => row.filePath === 'over-limit.js').gaps.some(gap => gap.rule === 'TAINT_FLOW' &&
+    gap.reasons.includes('Assignment exceeds the supported analysis boundary.')));
+});
+
 test('key-free branch protection checks the scanned commit and preserves history on incomplete metadata', async t => {
   const commit = 'b'.repeat(40);
   const archive = tar([['pax_global_header','g','52 comment=' + commit + '\n'], ['repo/index.js','0','export const ok = true;']]);
