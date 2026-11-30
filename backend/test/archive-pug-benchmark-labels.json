@@ -1,0 +1,445 @@
+[
+  {
+    "id": "extract-zip",
+    "repo": "max-mapper/extract-zip",
+    "sha256": "fbedaf56b295ef402cc2396e4917d51329c6059d25fcf22c3cae290896ee08b2",
+    "cases": [
+      {
+        "case": "Archive destination symlink",
+        "kind": "archive",
+        "expected": "issue",
+        "anchors": [
+          {
+            "path": "index.js",
+            "line": 132
+          }
+        ],
+        "evidence": [
+          {
+            "path": "index.js",
+            "line": 58
+          },
+          {
+            "path": "index.js",
+            "line": 130
+          },
+          {
+            "path": "index.js",
+            "line": 132
+          }
+        ],
+        "basis": "The canonicalization covers the parent directory. The final destination can still refer to a symbolic link and the writer opens it without checking the final component.",
+        "advisory": "https://github.com/advisories/GHSA-7pqw-9j4j-h8q3",
+        "ruleId": "ARCHIVE_FINAL_DESTINATION_SYMLINK"
+      },
+      {
+        "case": "Canonical parent check on the same filesystem",
+        "kind": "archive",
+        "expected": "safe",
+        "anchors": [
+          {
+            "path": "index.js",
+            "line": 61
+          }
+        ],
+        "evidence": [
+          {
+            "path": "index.js",
+            "line": 58
+          },
+          {
+            "path": "index.js",
+            "line": 59
+          },
+          {
+            "path": "index.js",
+            "line": 65
+          }
+        ],
+        "basis": "The checked branch rejects a canonical parent outside the root on the same filesystem before calling extraction. This control covers the parent path check.",
+        "ruleId": "ARCHIVE_CANONICAL_PARENT"
+      }
+    ],
+    "sha": "d64157132e8d9841054f72bb5d76b87a8d9f246d"
+  },
+  {
+    "id": "node-stream-zip",
+    "repo": "antelle/node-stream-zip",
+    "sha256": "13b471883476d0f97cf7fbe8a51a5c9b788b6614b3b175706230206469337875",
+    "cases": [
+      {
+        "case": "Default ZIP entry pathname validation",
+        "kind": "archive",
+        "expected": "safe",
+        "anchors": [
+          {
+            "path": "node_stream_zip.js",
+            "line": 518
+          },
+          {
+            "path": "node_stream_zip.js",
+            "line": 550
+          }
+        ],
+        "evidence": [
+          {
+            "path": "node_stream_zip.js",
+            "line": 348
+          },
+          {
+            "path": "node_stream_zip.js",
+            "line": 349
+          },
+          {
+            "path": "node_stream_zip.js",
+            "line": 897
+          }
+        ],
+        "basis": "The default parser validates names before extraction. The control covers lexical pathname checks with a fresh destination and name validation enabled.",
+        "ruleId": "ARCHIVE_DEFAULT_NAME_VALIDATION"
+      }
+    ],
+    "sha": "61eb83e29d9e127935b04553cc9543e6bc86d3cd"
+  },
+  {
+    "id": "pug",
+    "repo": "pugjs/pug",
+    "sha256": "8b9cb873cc0a8d0720dfd66c248d52010a11b321f5cbd2781266ade05fe7ef72",
+    "cases": [
+      {
+        "case": "Untrusted client-compiler options",
+        "kind": "pug",
+        "expected": "issue",
+        "anchors": [
+          {
+            "path": "packages/pug/lib/index.js",
+            "line": 328
+          },
+          {
+            "path": "packages/pug-code-gen/index.js",
+            "line": 173
+          }
+        ],
+        "evidence": [
+          {
+            "path": "packages/pug/lib/index.js",
+            "line": 313
+          },
+          {
+            "path": "packages/pug/lib/index.js",
+            "line": 328
+          },
+          {
+            "path": "packages/pug-code-gen/index.js",
+            "line": 173
+          }
+        ],
+        "basis": "This historical release forwards the caller's name option into generated JavaScript without validating it. The exposure is conditional on a consumer supplying untrusted compiler options.",
+        "advisory": "https://github.com/advisories/GHSA-3965-hpx2-q597",
+        "ruleId": "PUG_CLIENT_COMPILER_NAME"
+      }
+    ],
+    "sha": "d4b7f602ba38212c2a5ad9431479ce959c466c4b"
+  },
+  {
+    "id": "hackathon",
+    "repo": "sahat/hackathon-starter",
+    "sha256": "877a2a042245f94170b341b3a13ab85269e0ee013bec7f8eb96a931e65116813",
+    "cases": [
+      {
+        "case": "Stored profile name in an escaped form attribute",
+        "kind": "pug",
+        "expected": "safe",
+        "anchors": [
+          {
+            "path": "controllers/user.js",
+            "line": 304
+          },
+          {
+            "path": "views/account/profile.pug",
+            "line": 24
+          }
+        ],
+        "evidence": [
+          {
+            "path": "controllers/user.js",
+            "line": 335
+          },
+          {
+            "path": "models/User.js",
+            "line": 60
+          },
+          {
+            "path": "app.js",
+            "line": 170
+          },
+          {
+            "path": "views/account/profile.pug",
+            "line": 24
+          }
+        ],
+        "basis": "The profile name is stored as a string, passed through the authenticated user local, and rendered in a normal escaped Pug attribute of a fixed template.",
+        "ruleId": "PUG_ESCAPED_FIXED_VIEW"
+      }
+    ],
+    "sha": "7ead75c76af6b00b0d3262ba2d07c8c422b8c0f9"
+  },
+  {
+    "id": "generator",
+    "repo": "expressjs/generator",
+    "sha256": "ee28040a7bc06b3e4ef23e8c05a396f217e7df4baad8693e860c4bf434b99a66",
+    "cases": [
+      {
+        "case": "Fixed index template containing an escaped title",
+        "kind": "pug",
+        "expected": "safe",
+        "anchors": [
+          {
+            "path": "templates/js/routes/index.js",
+            "line": 6
+          },
+          {
+            "path": "templates/views/index.pug",
+            "line": 4
+          },
+          {
+            "path": "templates/views/index.pug",
+            "line": 5
+          }
+        ],
+        "evidence": [
+          {
+            "path": "templates/js/routes/index.js",
+            "line": 6
+          },
+          {
+            "path": "templates/views/index.pug",
+            "line": 1
+          },
+          {
+            "path": "templates/views/index.pug",
+            "line": 5
+          }
+        ],
+        "basis": "The generated handler selects a fixed view and passes a title separately. The Pug variant renders it as escaped text.",
+        "ruleId": "PUG_ESCAPED_FIXED_VIEW"
+      },
+      {
+        "case": "Fixed error template containing escaped error text",
+        "kind": "pug",
+        "expected": "safe",
+        "anchors": [
+          {
+            "path": "templates/js/app.js.ejs",
+            "line": 47
+          },
+          {
+            "path": "templates/views/error.pug",
+            "line": 4
+          },
+          {
+            "path": "templates/views/error.pug",
+            "line": 6
+          }
+        ],
+        "evidence": [
+          {
+            "path": "templates/js/app.js.ejs",
+            "line": 42
+          },
+          {
+            "path": "templates/js/app.js.ejs",
+            "line": 47
+          },
+          {
+            "path": "templates/views/error.pug",
+            "line": 4
+          },
+          {
+            "path": "templates/views/error.pug",
+            "line": 6
+          }
+        ],
+        "basis": "The generator fills locals before rendering a fixed error view. Its Pug variant escapes the message and the stack as text. The control covers template injection and escaping.",
+        "ruleId": "PUG_ESCAPED_FIXED_VIEW"
+      }
+    ],
+    "sha": "a1f384101a59cbade670e09b4d6f267c0759e9f1"
+  },
+  {
+    "id": "unzipper",
+    "repo": "zjonsson/node-unzipper",
+    "version": "0.12.3",
+    "sha": "d19c3fb9c1bbdce6e6bcb701ac65ddb071e1eb31",
+    "sha256": "d2ffa6bc126ac421bccb42d97a89e9f85a069f283a54175c0c5ed3d1cb612041",
+    "cases": [
+      {
+        "case": "Archive prefix comparison lacks a directory boundary",
+        "expected": "issue",
+        "anchors": [
+          {
+            "path": "lib/extract.js",
+            "line": 24
+          },
+          {
+            "path": "lib/extract.js",
+            "line": 36
+          }
+        ],
+        "evidence": [
+          {
+            "path": "lib/extract.js",
+            "line": 23
+          },
+          {
+            "path": "lib/extract.js",
+            "line": 24
+          },
+          {
+            "path": "lib/extract.js",
+            "line": 36
+          }
+        ],
+        "basis": "An archive entry supplies a path component. A plain prefix comparison fails to establish a directory separator boundary before the default writer opens the selected path.",
+        "reference": "https://github.com/ZJONSSON/node-unzipper/blob/d19c3fb9c1bbdce6e6bcb701ac65ddb071e1eb31/lib/extract.js#L23-L36",
+        "ruleId": "ARCHIVE_STREAM_ROOT_PREFIX"
+      }
+    ]
+  },
+  {
+    "id": "adm-zip",
+    "repo": "cthackers/adm-zip",
+    "version": "0.5.16",
+    "sha": "1c7860ff5005cd30bf5dc6e557c9b312fedc0a66",
+    "sha256": "6f0faa88b2bde581672ad11323d9a82bfb88f8f1347dbbccf01f2d5780849bdd",
+    "cases": [
+      {
+        "case": "Lexical canonicalization in bulk extraction",
+        "expected": "safe",
+        "anchors": [
+          {
+            "path": "adm-zip.js",
+            "line": 757
+          },
+          {
+            "path": "adm-zip.js",
+            "line": 768
+          }
+        ],
+        "evidence": [
+          {
+            "path": "util/utils.js",
+            "line": 254
+          },
+          {
+            "path": "util/utils.js",
+            "line": 255
+          },
+          {
+            "path": "adm-zip.js",
+            "line": 757
+          }
+        ],
+        "basis": "Bulk extraction canonicalizes the name with a POSIX root before joining it to the destination. This control covers lexical traversal in a fresh POSIX directory with no links or concurrent writers.",
+        "reference": "https://github.com/cthackers/adm-zip/blob/1c7860ff5005cd30bf5dc6e557c9b312fedc0a66/adm-zip.js#L750-L768",
+        "ruleId": "ARCHIVE_POSIX_CANONICAL_NAME"
+      }
+    ]
+  },
+  {
+    "id": "pug-303",
+    "repo": "pugjs/pug",
+    "version": "3.0.3",
+    "sha": "32acfe8f197dc44c54e8af32c7d7b19aa9d350fb",
+    "sha256": "fc3e126d723949f9d6edd1230bd45881e382e546c773b370127f6e87d028754a",
+    "cases": [
+      {
+        "case": "Identifier validation before client code generation",
+        "expected": "safe",
+        "anchors": [
+          {
+            "path": "packages/pug/lib/index.js",
+            "line": 328
+          },
+          {
+            "path": "packages/pug-code-gen/index.js",
+            "line": 69
+          },
+          {
+            "path": "packages/pug-code-gen/index.js",
+            "line": 195
+          }
+        ],
+        "evidence": [
+          {
+            "path": "packages/pug-code-gen/index.js",
+            "line": 32
+          },
+          {
+            "path": "packages/pug-code-gen/index.js",
+            "line": 43
+          },
+          {
+            "path": "packages/pug-code-gen/index.js",
+            "line": 69
+          },
+          {
+            "path": "packages/pug-code-gen/index.js",
+            "line": 70
+          }
+        ],
+        "basis": "The default code-generation dependency rejects invalid function names in its constructor, before creating JavaScript.",
+        "reference": "https://github.com/pugjs/pug/releases/tag/pug%403.0.3",
+        "ruleId": "PUG_CLIENT_COMPILER_IDENTIFIER_GUARD"
+      }
+    ]
+  },
+  {
+    "id": "pug-304",
+    "repo": "pugjs/pug",
+    "version": "3.0.4",
+    "sha": "c323ed3e630b931bc04790efb509d34ac5927040",
+    "sha256": "0e95ee959677bc67ea70b2df8c14bf4e4d08c675849ba01bf9e8d16cc28677d8",
+    "cases": [
+      {
+        "case": "Identifier validation before client code generation",
+        "expected": "safe",
+        "anchors": [
+          {
+            "path": "packages/pug/lib/index.js",
+            "line": 328
+          },
+          {
+            "path": "packages/pug-code-gen/index.js",
+            "line": 69
+          },
+          {
+            "path": "packages/pug-code-gen/index.js",
+            "line": 195
+          }
+        ],
+        "evidence": [
+          {
+            "path": "packages/pug-code-gen/index.js",
+            "line": 32
+          },
+          {
+            "path": "packages/pug-code-gen/index.js",
+            "line": 43
+          },
+          {
+            "path": "packages/pug-code-gen/index.js",
+            "line": 69
+          },
+          {
+            "path": "packages/pug-code-gen/index.js",
+            "line": 70
+          }
+        ],
+        "basis": "The same identifier guard remains on the built-in code-generation path. This control covers the function-name option.",
+        "reference": "https://github.com/pugjs/pug/releases/tag/pug%403.0.4",
+        "ruleId": "PUG_CLIENT_COMPILER_IDENTIFIER_GUARD"
+      }
+    ]
+  }
+]

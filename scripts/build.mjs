@@ -6,7 +6,9 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../', import.meta.url));
 execFileSync(process.execPath, ['--test', 'backend/test/walter.test.mjs'], {cwd: root, stdio:'inherit'});
 const files = ['backend/src/index.mjs', 'backend/src/source.mjs', 'backend/src/checks.mjs', 'backend/src/report.mjs',
-  'backend/src/flows.mjs', 'backend/src/verification.mjs',
+  'backend/src/flows.mjs', 'backend/src/flow-links.mjs', 'backend/src/source-assets.mjs', 'backend/src/path-helpers.mjs', 'backend/src/verification.mjs',
+  'backend/src/stored-flows.mjs', 'backend/src/file-effects.mjs', 'backend/src/imported-effects.mjs', 'backend/src/framework-flows.mjs',
+  'backend/src/response-policy.mjs', 'backend/src/archive-flows.mjs', 'backend/src/library-flows.mjs',
   'backend/src/configuration.mjs', 'backend/src/programs.mjs', 'backend/src/scan-worker.mjs',
   'backend/src/remediation.mjs', 'backend/src/policy.mjs', 'backend/src/advisories.mjs',
   'backend/src/quality.mjs', 'backend/src/workflows.mjs',

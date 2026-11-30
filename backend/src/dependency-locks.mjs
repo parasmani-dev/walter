@@ -27,6 +27,22 @@ function rows(text) {
   return { entries, get: (...keys) => lookup.get(JSON.stringify(keys)) };
 }
 
+const npmNameAt = (location, entry) => entry?.name ?? location.slice(location.lastIndexOf('node_modules/') + 13);
+const registryIntegrity = /(?:^|\s)sha(?:1|256|384|512)-[A-Za-z0-9+/]+={0,2}(?:\s|$)/;
+
+function fromPublicBundle(packages, location, pkg) {
+  while (pkg?.inBundle === true && !pkg.link && pkg.resolved === undefined &&
+         npmEntry(npmNameAt(location, pkg), pkg.version)) {
+    const parent = location.lastIndexOf('/node_modules/');
+    if (parent < 0) return false;
+    location = location.slice(0, parent);
+    pkg = Object.hasOwn(packages, location) ? packages[location] : null;
+    if (!pkg?.link && publicTarball(pkg?.resolved, npmNameAt(location, pkg), pkg?.version))
+      return typeof pkg.integrity === 'string' && registryIntegrity.test(pkg.integrity);
+  }
+  return false;
+}
+
 function readNpm(text, add, gap) {
   let document;
   try { document = JSON.parse(text.replace(/^\uFEFF/, '')); }
@@ -36,8 +52,8 @@ function readNpm(text, add, gap) {
   for (const [location, pkg] of Object.entries(document.packages)) {
     if (!/(?:^|\/)node_modules\//.test(location)) { declarations.set(location || '.', pkg); continue; }
     if (pkg?.link === true) continue;
-    const name = pkg?.name ?? location.split('node_modules/').at(-1);
-    if (!publicTarball(pkg?.resolved, name, pkg?.version)) {
+    const name = npmNameAt(location, pkg);
+    if (!publicTarball(pkg?.resolved, name, pkg?.version) && !fromPublicBundle(document.packages, location, pkg)) {
       gap('Some entries lack a supported public npm registry name and locked version.');
       continue;
     }
@@ -143,28 +159,48 @@ function readYarnClassic(text, add, gap) {
   return { format: 'yarn-1', covers: (_dir, _group, name, spec) => selectors.has(name + '@' + spec) };
 }
 
-function readYarnModern(text, add, gap, defaultRegistry) {
+function builtinYarnPatch(locator, version, bases) {
+  if (!locator || !npmEntry(locator.name, version) || !bases.has(locator.name + '@' + version)) return null;
+  const match = /^patch:([^#]+)#optional!builtin<compat\/(fsevents|resolve|typescript)>::version=([^&]+)&hash=([0-9a-f]{6})$/.exec(locator.reference);
+  if (!match || match[2] !== locator.name || match[3] !== version) return null;
+  try {
+    if (decodeURIComponent(match[1]) !== locator.name + '@npm:' + version) return null;
+  } catch { return null; }
+  return { builtin: 'compat/' + locator.name, hash: match[4] };
+}
+
+function readYarnModern(text, add, gap, defaultRegistry, builtinPatches) {
   const tree = rows(text);
-  if (!tree || tree.get('__metadata', 'version') !== '8') return null;
+  const format = tree?.get('__metadata', 'version');
+  if (!['8', '10'].includes(format)) return null;
   const selectors = new Set(), workspaces = new Map();
-  for (const row of tree.entries) {
-    if (row.path.length !== 1 || row.path[0] === '__metadata') continue;
-    const key = row.path[0];
-    const locator = descriptor(tree.get(key, 'resolution') ?? '');
+  const packages = tree.entries.filter(row => row.path.length === 1 && row.path[0] !== '__metadata')
+    .map(({path:[key]}) => ({key, locator:descriptor(tree.get(key,'resolution') ?? ''), version:tree.get(key,'version')}));
+  const registryEntry = ({locator,version}) => defaultRegistry && locator?.reference === 'npm:' + version &&
+    npmEntry(locator.name, version);
+  const bases = new Set(packages.filter(registryEntry).map(({locator,version})=>locator.name+'@'+version));
+  for (const entry of packages) {
+    const {key, locator, version} = entry;
+    const requested = yarnSelectors(key);
     if (locator?.reference.startsWith('workspace:')) {
       workspaces.set(posix.normalize(locator.reference.slice(10)), key);
-      for (const entry of yarnSelectors(key)) selectors.add(entry);
+      for (const selector of requested) selectors.add(selector);
       continue;
     }
-    const version = tree.get(key, 'version');
-    if (!defaultRegistry || !locator || locator.reference !== 'npm:' + version || !npmEntry(locator.name, version)) {
+    const patch = builtinPatches && locator?.reference.startsWith('patch:') && requested.length > 0 &&
+      requested.every(selector => {
+        const request = descriptor(selector);
+        return request?.name === locator.name && request.reference.startsWith('patch:') &&
+          request.reference.endsWith('#optional!builtin<compat/' + locator.name + '>');
+      }) ? builtinYarnPatch(locator, version, bases) : null;
+    if (!registryEntry(entry) && !patch) {
       gap('Some Yarn entries use unsupported locators or registry sources.');
       continue;
     }
-    for (const entry of yarnSelectors(key)) selectors.add(entry);
-    add(locator.name, version);
+    for (const selector of requested) selectors.add(selector);
+    add(locator.name, version, patch);
   }
-  return { format: 'yarn-8', covers(dir, _group, name, spec) {
+  return { format: 'yarn-' + format, covers(dir, _group, name, spec) {
     const workspace = workspaces.get(dir);
     if (!workspace) return false;
     const declared = tree.get(workspace, 'dependencies', name) ?? tree.get(workspace, 'optionalDependencies', name);
@@ -176,11 +212,14 @@ function readYarnModern(text, add, gap, defaultRegistry) {
 
 export function inventoryLockfiles(source) {
   const issues = new Map(), inventory = new Map(), selected = new Map(), locks = new Map(), parsed = [];
+  const patches = [];
   const available = new Map(source.dependencyLocks.map(file => [file.path, file]));
   const unreadConfig = (source.unread ?? []).filter(path => /(?:^|\/)(?:\.npmrc|\.yarnrc(?:\.yml)?)$/.test(path));
   const customRegistry = unreadConfig.length > 0 || source.files.some(file =>
     (/(?:^|\/)\.npmrc$/.test(file.path) && /(?:^|\n)\s*(?:@[\w.-]+:)?registry\s*=\s*(?!https:\/\/registry\.(?:npmjs\.org|yarnpkg\.com)\/?(?:[ \t]*(?:[;#][^\n]*)?)(?:\r?\n|$))\S/.test(file.text)) ||
     (/(?:^|\/)\.yarnrc(?:\.yml)?$/.test(file.path) && /(?:^|\n)\s*(?:npmRegistryServer|npmScopes|registry)\b/.test(file.text)));
+  const builtinPatches = !customRegistry && !source.files.some(file =>
+    /(?:^|\/)\.yarnrc(?:\.yml)?$/.test(file.path) && /(?:^|\n)\s*(?:plugins|yarnPath)\b/.test(file.text));
   function problem(path, message) {
     if (!issues.has(path)) issues.set(path, new Set());
     issues.get(path).add(message);
@@ -203,17 +242,18 @@ export function inventoryLockfiles(source) {
     for (const path of preferred) {
       const file = available.get(path);
       const gap = reason => problem(path, reason);
-      const add = (name, version) => {
+      const add = (name, version, patch) => {
         const key = name + '@' + version;
         if (!inventory.has(key)) {
           if (inventory.size >= 5000) { gap('The locked component limit was reached.'); return; }
           inventory.set(key, { name, version, paths: new Set() });
         }
         inventory.get(key).paths.add(path);
+        if (patch) patches.push({filePath:path, name, version, ...patch});
       };
       const name = posix.basename(path);
       const result = file && (name === 'pnpm-lock.yaml' ? readPnpm(file.text, add, gap, !customRegistry) :
-        name === 'yarn.lock' ? readYarnClassic(file.text, add, gap) ?? readYarnModern(file.text, add, gap, !customRegistry) :
+        name === 'yarn.lock' ? readYarnClassic(file.text, add, gap) ?? readYarnModern(file.text, add, gap, !customRegistry, builtinPatches) :
           readNpm(file.text, add, gap));
       if (!result) { gap('The lockfile is unreadable or uses an unsupported format.'); continue; }
       parsed.push({ path, format: result.format });
@@ -224,15 +264,23 @@ export function inventoryLockfiles(source) {
   for (const file of source.files) {
     if (posix.basename(file.path) !== 'package.json') continue;
     const manifest = readManifest(file.text);
+    if (!manifest) {
+      problem(file.path, 'The manifest could not be compared with the lockfile.');
+      continue;
+    }
     const directory = posix.dirname(file.path);
     let root = directory;
     while (root !== '.' && !locks.has(root)) root = posix.dirname(root);
-    if (!manifest || dependencyGroups.some(group => Object.entries(manifest[group] ?? {}).some(([name, spec]) =>
-      !selected.get(root)?.some(lock => lock.covers(posix.relative(root, directory) || '.', group, name, spec)))))
-      problem(file.path, 'The supported lockfile does not cover all current manifest declarations.');
+    const relative = posix.relative(root, directory) || '.';
+    if (dependencyGroups.some(group => Object.entries(manifest[group] ?? {}).some(([name, spec]) =>
+      !selected.get(root)?.some(lock => lock.covers(relative, group, name, spec))))) {
+      problem(file.path, locks.has(root) ? 'The supported lockfile does not cover all current manifest declarations.' :
+        'No supported lockfile was found for this manifest. Exact dependency versions are unavailable.');
+    }
   }
   return { status: issues.size ? 'INCOMPLETE' : parsed.length ? 'COMPLETE' : 'NO_LOCKFILE',
     lockfiles: parsed.sort((a, b) => a.path.localeCompare(b.path)),
     components: [...inventory.values()].map(item => ({ ...item, paths: [...item.paths].sort() })),
-    issues: [...issues].map(([filePath, reasons]) => ({ filePath, reasons: [...reasons] })) };
+    issues: [...issues].map(([filePath, reasons]) => ({ filePath, reasons: [...reasons] })),
+    ...(patches.length ? {patches} : {}) };
 }

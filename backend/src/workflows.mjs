@@ -1,11 +1,30 @@
 import { blockDocuments } from './yaml-blocks.mjs';
+import { inspectMutableImage } from './infrastructure.mjs';
 
 export const actionsLockPath = '.github/workflows/actions.lock';
 const keyOnly = /^(?:[\w-]+|"[\w-]+"|'[\w-]+'):[ \t]*(?:#.*)?$/;
 const jobsKey = /^(?:jobs|"jobs"|'jobs'):[ \t]*(?:#.*)?$/;
 const stepsKey = /^(?:steps|"steps"|'steps'):[ \t]*(?:#.*)?$/;
 const literalUses = /^(?:uses|"uses"|'uses')[ \t]*:[ \t]*(["']?)([\w.-]+\/[\w.-]+(?:\/[\w.-]+)*)@([\w./-]+)\1(?:[ \t]+#.*)?[ \t]*$/;
+const dockerUses = /^(?:uses|"uses"|'uses')[ \t]*:[ \t]*(["']?)docker:\/\/([a-z0-9][a-z0-9_./:-]*)(?:@([\w.+-]+:[a-z0-9=_-]+))?\1(?:[ \t]+#.*)?[ \t]*$/i;
 const reusablePath = /\/\.github\/workflows\/[^/]+\.ya?ml$/;
+
+export function inspectWorkflowImages(text, emit) {
+  const docs = blockDocuments(text, {inlineCollections:true});
+  if (docs.length !== 1 || docs[0].unsupported) return;
+  const {entries} = docs[0];
+  const values = new Map(entries.map(entry => [JSON.stringify(entry.path), entry.value]));
+  for (const {path, value, line} of entries) {
+    const [section, job, scope, name, field, input] = path;
+    if (section !== 'jobs' || typeof job !== 'string') continue;
+    const jobContainer = scope === 'container' && (path.length === 3 || (path.length === 4 && name === 'image'));
+    const serviceContainer = scope === 'services' && path.length === 5 && field === 'image';
+    const qemuInput = scope === 'steps' && Number.isInteger(name) && path.length === 6 && field === 'with' && input === 'image' &&
+      /^docker\/setup-qemu-action@[\w./-]+$/i.test(values.get(JSON.stringify([section,job,scope,name,'uses'])) ?? '');
+    if (jobContainer || serviceContainer || qemuInput)
+      inspectMutableImage(value, emit, 'GITHUB_WORKFLOW_MUTABLE_IMAGE', line, path.join('.'));
+  }
+}
 
 // Recognize the ordinary block-mapped job and step shape. Leave other YAML
 // constructs to a parser with full workflow-schema support.
@@ -14,6 +33,16 @@ export function unpinnedReferences(lines) {
   let jobIndent, fieldIndent, itemIndent, stepFieldIndent, multilineQuote, blockIndent;
   const references = [];
   function record(content, lineNumber, reusable) {
+    const docker = !reusable && dockerUses.exec(content);
+    if (docker) {
+      const [, , image, digest] = docker;
+      if (image.length <= 255 && !/^sha256:[\da-f]{64}$/.test(digest ?? '')) {
+        const colon = image.lastIndexOf(':');
+        const target = colon > image.lastIndexOf('/') ? image.slice(0, colon) : image;
+        references.push({ target, lineNumber, docker: true });
+      }
+      return;
+    }
     const match = literalUses.exec(content);
     if (!match || match[2].length > 180 || /^[a-f0-9]{40}$/i.test(match[3]) ||
       reusablePath.test(match[2]) !== reusable) return;

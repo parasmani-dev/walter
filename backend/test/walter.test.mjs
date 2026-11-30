@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, rm, readdir, rename } from 'node:fs/promises';
-import { createHash } from 'node:crypto';
+import { chmod, mkdtemp, mkdir, open, writeFile, readFile, rm, readdir, rename } from 'node:fs/promises';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -15,7 +15,11 @@ import { inspect } from '../src/checks.mjs';
 import { baseline, measure } from './accuracy.mjs';
 import { verifiedFix } from '../src/configuration.mjs';
 import { measurePhases } from './phase-benchmark.mjs';
+import { scoreJuiceTiming } from './juice-timing.mjs';
 import { eligibleUpgrade } from '../src/dependency-upgrades.mjs';
+import { controlArchive, pathControls, asyncPathControls, callbackPathControls, storedTextControls, frameworkControls,
+  orderedFrameworkControls, mountedFrameworkControls, heldOutFrameworkControls, fluentSelectorControls, routeTableControls,
+  missedFlowControls } from './path-controls.mjs';
 
 const sensitive = 'test-' + '0123456789abcdefghijklmnopqrstuvwxyz';
 const example = 'const token = "' + sensitive + '";\n';
@@ -51,6 +55,67 @@ async function fixture(t, extra = {}) {
   return { scanRoot, dataDir, start, stop, scan, post, get url() { return url; } };
 }
 const states = job => { assert.equal(job.status, 'COMPLETED', job.error); return job.result.jsonReport.findings.map(row => row.classification); };
+
+test('scan progress reflects completed work, live advisory counts, skips and failure', async t => {
+  let respond;
+  const hold = new Promise(resolve => { respond = resolve; });
+  const f = await fixture(t, { advisoryLookup:true, async fetchOsv() {
+    await hold;
+    return Response.json({ results:[{}] });
+  } });
+  await writeFile(join(f.scanRoot, 'package-lock.json'), JSON.stringify({lockfileVersion:3, packages:{
+    '': {}, 'node_modules/sample':{version:'1.2.3', resolved:'https://registry.npmjs.org/sample/-/sample-1.2.3.tgz'}
+  }}));
+  const {jobId} = await (await f.post({repositoryPath:'.'})).json();
+  const read = async () => (await fetch(f.url + '/scan/' + jobId)).json();
+  async function waitFor(predicate) {
+    for (let i=0; i<200; i++) {
+      const job = await read();
+      if (predicate(job)) return job;
+      assert.notEqual(job.status, 'FAILED', job.error);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.fail('Expected scan stage was not observed');
+  }
+  try {
+    const during = await waitFor(job => job.pipeline.stages.some(stage => stage.id === 'advisories' && stage.state === 'running'));
+    const stages = during.pipeline.stages;
+    assert.equal(during.status, 'RUNNING');
+    assert.deepEqual(stages.map(stage => stage.state), ['complete','complete','skipped','running','skipped','pending']);
+    assert.deepEqual(stages.find(stage => stage.id === 'advisories').metrics, {phase:'versions',checkedVersions:0,selectedVersions:1});
+    assert.equal(stages[0].metrics.files, 1);
+  } finally { respond(); }
+  const finished = await waitFor(job => job.status === 'COMPLETED');
+  assert.ok(finished.pipeline.elapsedMs >= 0);
+  assert.ok(finished.pipeline.queueMs >= 0);
+  assert.deepEqual(finished.pipeline.stages.map(stage => stage.state), ['complete','complete','skipped','complete','skipped','complete']);
+  assert.equal(finished.pipeline.stages.find(stage => stage.id === 'advisories').metrics.checkedVersions, 1);
+  const failed = await f.scan({repositoryPath:'missing-folder'});
+  assert.equal(failed.status, 'FAILED');
+  assert.equal(failed.pipeline.stages[0].state, 'failed');
+  assert.equal(failed.pipeline.stages.at(-1).state, 'pending');
+});
+
+test('summary export groups priorities and limits the diagram while preserving full findings and paths', async t => {
+  const f = await fixture(t);
+  await mkdir(join(f.scanRoot, 'src', 'lib'), {recursive:true});
+  await writeFile(join(f.scanRoot, 'src', 'lib', 'route.js'), 'res.send(req.query.name);');
+  await writeFile(join(f.scanRoot, 'src', 'route.js'), 'res.send(req.query.name);');
+  await writeFile(join(f.scanRoot, 'README.md'), '# Fixture');
+  const job = await f.scan();
+  assert.equal(job.status, 'COMPLETED', job.error);
+  assert.deepEqual(job.fileTree.map(item => [item.path, item.depth]), [
+    ['README.md', 0], ['src', 0], ['src/lib', 1], ['src/lib/route.js', 2], ['src/route.js', 1]
+  ]);
+  const {jsonReport, summaryMarkdown, markdownReport} = job.result;
+  assert.equal(jsonReport.summary.severity.HIGH, 2);
+  assert.equal(jsonReport.summary.priorities[0].blocking, 2);
+  assert.ok(Number.isInteger(jsonReport.scanMetadata.durationMs));
+  assert.match(summaryMarkdown, /## At a glance[\s\S]*2 blocking findings[\s\S]*## Top priorities[\s\S]*## Repository structure/);
+  assert.match(summaryMarkdown, /├── src\/\n│   ├── lib\/ …\n│   └── route\.js\n└── README\.md/);
+  assert.doesNotMatch(summaryMarkdown, /## Findings|Inspect destination argument/);
+  assert.match(markdownReport, /│   │   └── route\.js[\s\S]*## Findings[\s\S]*Inspect destination argument/);
+});
 
 test('real HTTP jobs retain redacted history through restart, resolution and reintroduction', async t => {
   const f = await fixture(t);
@@ -574,7 +639,8 @@ test('hosted analysis checks configuration, syntax and cross-file imports withou
   assert.equal(first.status, 'COMPLETED', first.error);
   const report = first.result.jsonReport;
   assert.deepEqual(report.findings.map(({finding}) => finding.ruleId ?? finding.findingType).sort(),
-    ['CONTAINER_FLOATING_IMAGE','CONTAINER_ROOT_USER','JS_SYNTAX','MISSING_LOCAL_IMPORT','NODE_TLS_DISABLED','NPM_TLS_DISABLED','PRODUCTION_DEBUG']);
+    ['CONTAINER_FLOATING_IMAGE','CONTAINER_FLOATING_IMAGE','CONTAINER_ROOT_USER','JS_SYNTAX','MISSING_LOCAL_IMPORT',
+      'NODE_TLS_DISABLED','NPM_TLS_DISABLED','PRODUCTION_DEBUG']);
   assert.equal(report.findings.find(({finding}) => finding.findingType === 'MISSING_LOCAL_IMPORT').finding.targetPath, 'missing.js');
   assert.match(first.result.markdownReport, /Import target missing\.js/);
   assert.equal(report.coverage.find(file => file.filePath === 'broken.cjs').gaps[0].rule, 'MISSING_LOCAL_IMPORT');
@@ -1052,15 +1118,110 @@ test('TypeScript verification distinguishes syntax errors from unsupported type 
   ].join('\n'));
   await writeFile(join(f.scanRoot, 'present.ts'), 'export const label: string = "test";');
   await writeFile(join(f.scanRoot, 'broken.ts'), 'const value: number = ;');
-  await writeFile(join(f.scanRoot, 'compiler-only.ts'), 'enum Mode { Debug, Release }');
+  await writeFile(join(f.scanRoot, 'ambiguous.ts'), 'export const value: number = *;');
+  await writeFile(join(f.scanRoot, 'compiler-only.ts'), 'enum Mode { Debug = getMode() }');
+  await writeFile(join(f.scanRoot, 'shape.d.ts'), 'export declare const value: number;');
+  await writeFile(join(f.scanRoot, 'shape.tst.ts'), 'import { value } from "./shape.js";\ntype Value = typeof value;');
+  await writeFile(join(f.scanRoot, 'runtime.ts'), 'import { value } from "./shape.js";\nconsole.log(value);');
+  await writeFile(join(f.scanRoot, 'with-enum.mts'), [
+    'export enum Mode {', '  Debug = 2,', '  Release,', '}', '',
+    'import "./missing-after-enum.mts";',
+    'const name: string = req.query.name;',
+    'res.send(name);'
+  ].join('\n'));
   const job = await f.scan();
   assert.equal(job.status, 'COMPLETED', job.error);
   const report = job.result.jsonReport;
   assert.deepEqual(report.findings.map(({finding}) => [finding.filePath, finding.findingType, finding.targetPath]), [
-    ['broken.ts', 'TS_SYNTAX', undefined], ['route.mts', 'MISSING_LOCAL_IMPORT', 'missing.mts']
+    ['broken.ts', 'TS_SYNTAX', undefined], ['route.mts', 'MISSING_LOCAL_IMPORT', 'missing.mts'],
+    ['runtime.ts', 'MISSING_LOCAL_IMPORT', 'shape.js'],
+    ['with-enum.mts', 'TAINT_FLOW', undefined], ['with-enum.mts', 'MISSING_LOCAL_IMPORT', 'missing-after-enum.mts']
   ]);
+  assert.equal(report.findings.find(({finding}) => finding.filePath === 'with-enum.mts' &&
+    finding.findingType === 'TAINT_FLOW').finding.lineNumber, 8);
+  assert.deepEqual(report.coverage.find(file => file.filePath === 'with-enum.mts').gaps, []);
+  assert.deepEqual(report.coverage.find(file => file.filePath === 'shape.tst.ts').gaps, []);
+  assert.equal(report.candidateDecisions.find(decision => decision.filePath === 'ambiguous.ts').verdict,'NEEDS_REVIEW');
   const unsupported = report.coverage.find(file => file.filePath === 'compiler-only.ts');
   assert.deepEqual(unsupported.gaps.map(gap => gap.rule), ['TS_SYNTAX','MISSING_LOCAL_IMPORT','TAINT_FLOW']);
+});
+
+test('decorated TypeScript retains import checks with the referenced project resolution mode', async t => {
+  const f=await fixture(t);
+  const app=join(f.scanRoot,'frontend','src');
+  await mkdir(join(app,'helpers'),{recursive:true});
+  await mkdir(join(f.scanRoot,'strict'),{recursive:true});
+  await writeFile(join(f.scanRoot,'frontend','tsconfig.json'),[
+    '// Editor configuration for the app and its tests.',
+    '{"references":[{"path":"./src/tsconfig.app.json"},{"path":"./src/tsconfig.spec.json"},],}',
+  ].join('\n'));
+  await writeFile(join(f.scanRoot,'frontend','tsconfig.base.json'),
+    '{"compilerOptions":{"moduleResolution":"bundler","experimentalDecorators":true}}');
+  for(const target of ['app','spec']) await writeFile(join(app,`tsconfig.${target}.json`),'{"extends":"../tsconfig.base.json"}');
+  await writeFile(join(app,'helper.service.ts'),'export const label = "present";');
+  await writeFile(join(app,'helpers','index.ts'),'export const present = true;');
+  await writeFile(join(app,'page.ts'),[
+    'import "./helper.service";','import "./helpers";','import "./missing.service";','import "./missing-explicit.ts";',
+    'import "./theme.css";','import { Component, Inject } from "@angular/core";',
+    '@Component({selector: "profile-box", providers: [provider({ tags: ["@literal"] })]})',
+    'export class Profile {',
+    '  @framework.Input({ name: "title" }) title: string;',
+    '  constructor(@Inject(TOKEN) entry: unknown) {}',
+    '}',
+  ].join('\n'));
+  await writeFile(join(app,'bad.ts'),'@Component({ selector: })\nexport class Broken {}');
+  await writeFile(join(f.scanRoot,'strict','tsconfig.json'),'{"compilerOptions":{"moduleResolution":"nodenext"}}');
+  await writeFile(join(f.scanRoot,'strict','page.mts'),'import "./outside";');
+  const report=(await f.scan()).result.jsonReport;
+  assert.deepEqual(report.findings.filter(({finding})=>finding.findingType==='MISSING_LOCAL_IMPORT')
+    .map(({finding})=>[finding.filePath,finding.targetPath]),[
+    ['frontend/src/page.ts','frontend/src/missing.service'],['frontend/src/page.ts','frontend/src/missing-explicit.ts'],
+  ]);
+  const decorated=report.coverage.find(file=>file.filePath==='frontend/src/page.ts');
+  assert.ok(decorated.completed.includes('TS_SYNTAX'));
+  assert.ok(decorated.completed.includes('MISSING_LOCAL_IMPORT'));
+  assert.deepEqual(decorated.gaps,[]);
+  assert.ok(report.coverage.find(file=>file.filePath==='frontend/src/bad.ts').gaps.some(gap=>gap.rule==='TS_SYNTAX'));
+});
+
+test('compiler-only TypeScript projections retain import checks and expose real syntax errors', async t => {
+  const f = await fixture(t);
+  await writeFile(join(f.scanRoot, 'tsconfig.json'), '{"compilerOptions":{"noEmit":true}}');
+  await writeFile(join(f.scanRoot, 'api.d.ts'), [
+    'import "./missing-in-declaration.js";', 'declare function api(): void;', 'export = api'
+  ].join('\n'));
+  const assertion = 'expect(reply).type.toBe<<Value extends number>(value: Value) => Value>();';
+  await writeFile(join(f.scanRoot, 'api.tst.ts'), [
+    'import "./missing-in-type-test.js";', 'const shift = 4<<2;', 'const result = shift<<class extends Object {};', assertion
+  ].join('\n'));
+  await writeFile(join(f.scanRoot, 'broken.tst.ts'), [assertion, 'const invalid: number = ;'].join('\n'));
+  const job = await f.scan();
+  assert.equal(job.status, 'COMPLETED', job.error);
+  const report = job.result.jsonReport;
+  assert.ok(report.findings.some(({finding}) => finding.filePath === 'api.d.ts' && finding.targetPath === 'missing-in-declaration.js'));
+  assert.ok(report.findings.some(({finding}) => finding.filePath === 'api.tst.ts' && finding.targetPath === 'missing-in-type-test.js'));
+  assert.ok(report.findings.some(({finding}) => finding.filePath === 'broken.tst.ts' && finding.findingType === 'TS_SYNTAX'));
+  for (const filePath of ['api.d.ts', 'api.tst.ts']) {
+    const row = report.coverage.find(file => file.filePath === filePath);
+    assert.deepEqual(row.gaps, []);
+    assert.ok(row.completed.includes('MISSING_LOCAL_IMPORT'));
+    assert.ok(!row.completed.includes('TAINT_FLOW'));
+  }
+});
+
+test('missing lockfiles leave manifests incomplete without guessing advisory versions', async t => {
+  const f = await fixture(t, {advisoryLookup:true, fetchOsv() {
+    assert.fail('A manifest range is insufficient for an exact-version lookup.');
+  }});
+  await writeFile(join(f.scanRoot, '.npmrc'), 'package-lock=false');
+  await writeFile(join(f.scanRoot, 'package.json'), '{"dependencies":{"example":"^1.0.0"}}');
+  const job = await f.scan();
+  assert.equal(job.status,'COMPLETED',job.error);
+  const report = job.result.jsonReport;
+  assert.equal(report.advisoryStatus,'PARTIAL');
+  assert.equal(report.advisories.selectedVersions,0);
+  assert.deepEqual(report.lockedDependencies.issues, [{filePath:'package.json',
+    reasons:['No supported lockfile was found for this manifest. Exact dependency versions are unavailable.']}]);
 });
 
 test('JSX and TSX verify tag boundaries and expressions without scanning markup text as code', async t => {
@@ -1152,6 +1313,545 @@ test('balanced assignments stay covered and RegExp execution is distinct from co
     gap.reasons.includes('Assignment exceeds the supported analysis boundary.')));
 });
 
+test('template and literal request access keep source evidence at the destination', async t => {
+  const f = await fixture(t);
+  await writeFile(join(f.scanRoot,'templates.js'), [
+    'const message = \x60Hello ${req?.["query"]?.name}\x60;',
+    'res.send(message);',
+    'res.send(\x60First ${\x60second ${req.body.name}\x60}\x60);',
+    'res.send(\x60Value ${req[field]}\x60);',
+    'res.send(escapeValue(\x60Value ${req.params.slug}\x60));'
+  ].join('\n'));
+  await writeFile(join(f.scanRoot,'safe.js'), [
+    'const input = req.headers["accept"];',
+    'req.headers[routeSymbol] = input;',
+    'logger.info(\x60${input}\x60);',
+    'assert.ok(req[routeSymbol]);',
+    'res.send(new Error(\x60Constant error ${result.code}\x60));',
+    '{ const req = {query: {name: "local"}}; res.send(\x60Hi ${req.query.name}\x60); }'
+  ].join('\n'));
+  await writeFile(join(f.scanRoot,'assignment.js'),'let value; ({body: value} = req); res.send(value);');
+  const tests=join(f.scanRoot,'types');
+  await mkdir(tests);
+  await writeFile(join(tests,'tsconfig.json'),'{"compilerOptions":{"noEmit":true}}');
+  await writeFile(join(tests,'fixture.tst.ts'),'res.send(req.query.name);');
+  await writeFile(join(tests,'runtime.ts'),'res.send(req.query.name);');
+  const job=await f.scan();
+  assert.equal(job.status,'COMPLETED',job.error);
+  const r=job.result.jsonReport;
+  assert.deepEqual(r.findings.map(({finding:f})=>[f.filePath,f.lineNumber,f.source]),[
+    ['templates.js',2,'req.query'],['templates.js',3,'req.body'],['types/runtime.ts',1,'req.query']
+  ]);
+  assert.deepEqual(r.candidateDecisions.filter(c=>c.verdict==='NEEDS_REVIEW').map(c=>[c.lineNumber,c.source]),[
+    [4,'req'],[5,'req.params']
+  ]);
+  assert.deepEqual(r.coverage.find(f=>f.filePath==='safe.js').gaps,[]);
+  assert.ok(r.coverage.find(f=>f.filePath==='assignment.js').gaps.some(g=>g.rule==='TAINT_FLOW'));
+  assert.ok(!r.coverage.find(f=>f.filePath==='types/fixture.tst.ts').completed.includes('TAINT_FLOW'));
+});
+
+test('SQL and shell verification follow executable text and ignore separately bound data', async t => {
+  const f = await fixture(t);
+  await writeFile(join(f.scanRoot,'commands.mjs'), [
+    'import { Pool } from "pg";',
+    'import { exec as shellRun, execFile } from "node:child_process";',
+    'const { execSync: runSync } = require("child_process");',
+    'const db = new Pool();',
+    'function endpoint(req) {',
+    '  const filter = req.query.filter || "";',
+    '  db.query("SELECT title FROM records WHERE title = " + filter);',
+    '  db.query("SELECT title FROM records WHERE title = $1", [filter]);',
+    '  db.query({text: "SELECT title FROM records WHERE title = $1", values: [filter]});',
+    '  db.query({text: `SELECT title FROM records WHERE title = ${filter}`});',
+    '  shellRun("inspect " + req.body.item, {cwd: "/fixed"});',
+    '  runSync(`inspect ${req.body.item}`);',
+    '  execFile("inspect", [req.body.item]);',
+    '  const pattern = /^[a-z]+$/;',
+    '  pattern.exec(req.body.item);',
+    '  router.query(req.body.item);',
+    '}'
+  ].join('\n'));
+  const {findings,candidateDecisions} = (await f.scan()).result.jsonReport;
+  assert.deepEqual(findings.map(({finding})=>[finding.lineNumber,finding.sink]), [[7,'query'],[10,'query'],[11,'exec'],[12,'execSync']]);
+  assert.deepEqual(candidateDecisions.filter(row=>row.findingType==='TAINT_FLOW' && row.verdict==='NEEDS_REVIEW'),[]);
+});
+
+test('outbound URLs and file paths distinguish destination inputs and possible validation', async t => {
+  const f = await fixture(t);
+  await writeFile(join(f.scanRoot,'destinations.mjs'), [
+    'import { join } from "node:path";',
+    'import { promises as fs } from "node:fs";',
+    'const { get: remoteGet } = require("node:https");',
+    'const read = fs.readFile;',
+    'async function example(req, res) {',
+    '  const url = req.body.url;',
+    '  if (url !== undefined) { await fetch(url); }',
+    '  await fetch("https://example.com/lookup/" + req.body.url);',
+    '  await fetch("https://example.com/", {body: req.body.url});',
+    '  remoteGet(req.query.target);',
+    '  const target = join("/public", req.params.filename);',
+    '  await read(target);',
+    '  await fs.writeFile("/fixed/report.txt", req.body.message);',
+    '  res.sendFile(req.params.filename, {root: "/public"});',
+    '  if (!allowed.has(url)) { audit(); return; }',
+    '  await fetch(url);',
+    '}',
+    'async function validated(req, res) {',
+    '  const key = req.query.key;',
+    '  try { const entry = await lookup(key); if (entry == null) { deny(); return; } }',
+    '  catch { deny(); return; }',
+    '  res.download(join("/downloads", key));',
+    '}',
+    '{ const fetch = value => value; fetch(req.query.value); }',
+    'const app = makeServer({',
+    '  route(req, res) { return fetch(req.body.url); }',
+    '});',
+    'fetch(app.address());'
+  ].join('\n'));
+  const {findings,candidateDecisions} = (await f.scan()).result.jsonReport;
+  assert.deepEqual(findings.map(({finding})=>[finding.lineNumber,finding.sink]),
+    [[7,'fetch'],[10,'get'],[12,'fs.readFile'],[26,'fetch']]);
+  assert.deepEqual(candidateDecisions.filter(row=>row.verdict==='NEEDS_REVIEW').map(row=>[row.lineNumber,row.sink]),
+    [[16,'fetch'],[22,'res.download']]);
+});
+
+test('snapshot-local CommonJS helpers retain caller evidence and fixed statements', async t => {
+  const f=await fixture(t);
+  await mkdir(join(f.scanRoot,'service'));
+  await writeFile(join(f.scanRoot,'controller.js'),[
+    'const service = require("./service");',
+    'function route(req, res) {',
+    '  service.byName(req.query.name);',
+    '  service.byId(req.params.id);',
+    '}'
+  ].join('\n'));
+  await writeFile(join(f.scanRoot,'overridden.js'),[
+    'const service = require("./service");',
+    'service.other = () => "fixed";',
+    'function route(req, res) { service.other(req.query.name); }'
+  ].join('\n'));
+  await writeFile(join(f.scanRoot,'service','index.js'),[
+    'const Database = require("better-sqlite3");',
+    'const db = new Database("example.db");',
+    'function byName(name) { return db.prepare(`SELECT title FROM items WHERE title = ${name}`).get(); }',
+    'function byId(id) { return db.prepare("SELECT title FROM items WHERE id = ?").get(id); }',
+    'function other(value) { return db.prepare(`SELECT title FROM items WHERE title = ${value}`).get(); }',
+    'module.exports = { byName, byId, other };'
+  ].join('\n'));
+  const {result}=await f.scan();
+  const hits=result.jsonReport.findings.map(row=>row.finding).filter(finding=>finding.findingType==='TAINT_FLOW');
+  assert.deepEqual(hits.map(row=>[row.filePath,row.lineNumber,row.sink]),[['service/index.js',3,'prepare']]);
+  assert.ok(hits[0].verification.trace.some(step=>step.filePath==='controller.js' && step.lineNumber===3 && step.source==='req.query'));
+  assert.match(result.markdownReport,/controller\.js \(line 3\)/);
+});
+
+test('conditional SQL and path helpers distinguish forwarding, validation and constant results', async t => {
+  const f=await fixture(t);
+  await writeFile(join(f.scanRoot,'routes.ts'),[
+    'import path from "node:path";',
+    'export function routes() {',
+    '  return ({params}: Request, res: Response) => {',
+    '    if (!params.file.includes("/")) guarded(params.file, res);',
+    '    direct(params.file, res);',
+    '    constant(params.file, res);',
+    '  };',
+    '  function direct(file, res) { res.sendFile(path.resolve("/public", file)); }',
+    '  function guarded(file, res) { res.sendFile(path.resolve("/public", normalize(file))); }',
+    '  function constant(file, res) { res.sendFile("/public/index.html"); }',
+    '}',
+    'export function search(req: Request) {',
+    '  let text = req.query.text === "default" ? "" : req.query.text ?? "";',
+    '  text = text.length <= 30 ? text : text.substring(0, 30);',
+    '  db.query(`SELECT title FROM items WHERE title = ${text}`);',
+    '  const fixed = req.query.text === "default" ? "a" : "b";',
+    '  db.query(`SELECT title FROM items WHERE title = ${fixed}`);',
+    '}'
+  ].join('\n'));
+  const {findings,candidateDecisions}=(await f.scan()).result.jsonReport;
+  const flows=findings.map(row=>row.finding).filter(row=>row.findingType==='TAINT_FLOW');
+  assert.deepEqual(flows.map(row=>row.lineNumber).sort((a,b)=>a-b),[8,15]);
+  const review=candidateDecisions.find(row=>row.lineNumber===9);
+  assert.equal(review.verdict,'NEEDS_REVIEW');
+  assert.ok(review.trace.some(step=>step.filePath==='routes.ts' && step.lineNumber===4));
+});
+
+test('text readers dismiss build-excluded examples until executable imports reference them', async t => {
+  const f=await fixture(t);
+  const folder=join(f.scanRoot,'data','examples');
+  await mkdir(folder,{recursive:true});
+  await writeFile(join(f.scanRoot,'tsconfig.json'),'{"exclude":["data/examples/**"]}');
+  await writeFile(join(f.scanRoot,'package.json'),'{"scripts":{"build":"tsc"}}');
+  await writeFile(join(folder,'sample.ts'),'export function demo(req) { db.query("SELECT * FROM entries WHERE name = " + req.query.name); }');
+  await writeFile(join(folder,'fragment.ts'),example+'export const unfinished: number = ;');
+  await writeFile(join(f.scanRoot,'reader.ts'),[
+    'import fs from "node:fs";',
+    'const examples = "data/examples";',
+    'export function show(res) {',
+    '  const list = fs.readdirSync(examples);',
+    '  res.json(list.map(file => fs.readFileSync(`${examples}/${file}`).toString()));',
+    '}'
+  ].join('\n'));
+  const baseline=(await f.scan()).result.jsonReport;
+  assert.ok(!baseline.findings.some(row=>row.finding.findingType==='TAINT_FLOW'));
+  const candidate=baseline.candidateDecisions.find(row=>row.findingType==='TAINT_FLOW');
+  assert.equal(candidate.verdict,'DISMISSED');
+  assert.ok(candidate.trace.some(step=>step.filePath==='reader.ts' && step.lineNumber===5));
+  const fragment=baseline.coverage.find(file=>file.filePath==='data/examples/fragment.ts');
+  assert.deepEqual(fragment.sourceText,{filePath:'reader.ts',lineNumber:5});
+  assert.ok(!fragment.completed.includes('TS_SYNTAX') && !fragment.completed.includes('MISSING_LOCAL_IMPORT'));
+  assert.deepEqual(fragment.gaps,[]);
+  assert.ok(baseline.findings.some(({finding})=>finding.filePath==='data/examples/fragment.ts' && finding.findingType==='SECRET_DETECTED'));
+  await writeFile(join(f.scanRoot,'entry.ts'),'export { demo } from "./data/examples/sample";\nimport "./data/examples/fragment";');
+  const imported=(await f.scan()).result.jsonReport;
+  assert.ok(imported.findings.some(row=>row.finding.filePath==='data/examples/sample.ts' && row.finding.findingType==='TAINT_FLOW'));
+  assert.ok(imported.findings.some(row=>row.finding.filePath==='data/examples/fragment.ts' && row.finding.findingType==='TS_SYNTAX'));
+});
+
+test('file helpers preserve a guard on the exact resolved value', async t => {
+  const f=await fixture(t);
+  await writeFile(join(f.scanRoot,'routes.mjs'),[
+    'import path from "node:path";',
+    'function route(req, res) {',
+    '  const target = path.resolve("/public", req.query.name);',
+    '  if (!target.startsWith("/public" + path.sep)) return;',
+    '  safe(target, res);',
+    '  changed(target, res);',
+    '  mixed(target, res);',
+    '}',
+    'function other(req, res) { mixed(path.resolve("/public", req.query.other), res); }',
+    'function safe(file, res) { const alias = file; res.sendFile(alias); }',
+    'function changed(file, res) { res.sendFile(normalize(file)); }',
+    'function mixed(file, res) { res.sendFile(file); }',
+    'function wrongBranch(req, res) {',
+    '  const target = path.resolve("/public", req.query.name);',
+    '  if (!target.startsWith("/public" + path.sep)) { res.sendFile(target); }',
+    '}',
+    'function fakeExit(req, res) {',
+    '  const target = path.resolve("/public", req.query.name);',
+    '  if (!target.startsWith("/public" + path.sep)) { recorder.return(); }',
+    '  res.sendFile(target);',
+    '}'
+  ].join('\n'));
+  const report=(await f.scan()).result.jsonReport;
+  const flows=report.findings.map(row=>row.finding).filter(row=>row.findingType==='TAINT_FLOW');
+  assert.deepEqual(flows.map(row=>row.lineNumber).sort((a,b)=>a-b),[12,20]);
+  const decisions=new Map(report.candidateDecisions.filter(row=>row.findingType==='TAINT_FLOW').map(row=>[row.lineNumber,row]));
+  assert.equal(decisions.get(10).verdict,'DISMISSED');
+  assert.ok(decisions.get(10).trace.some(step=>step.filePath==='routes.mjs' && step.lineNumber===4));
+  assert.equal(decisions.get(11).verdict,'NEEDS_REVIEW');
+  assert.equal(decisions.get(15).verdict,'NEEDS_REVIEW');
+});
+
+test('dynamic module loading and physical path checks retain distinct verdicts', async t => {
+  const fixtures=[...pathControls,...asyncPathControls];
+  const archives=new Map(fixtures.map(row=>[row.id,controlArchive(row.entries)]));
+  const f=await fixture(t,{fetchSource:async url=>new Response(archives.get(new URL(url).pathname.split('/')[2]))});
+  for (const {id,targets} of fixtures) {
+    const job=await f.scan({repositoryUrl:`controls/${id}`});
+    assert.equal(job.status,'COMPLETED',job.error);
+    const report=job.result.jsonReport;
+    const decisions=[...report.candidateDecisions,...report.findings.map(({finding})=>({...finding,verdict:finding.verification.verdict}))];
+    for (const [filePath,lineNumber,,expected] of targets) {
+      const match=decisions.find(row=>row.filePath===filePath && row.lineNumber===lineNumber && row.findingType==='TAINT_FLOW');
+      assert.equal(match?.verdict,expected,`${id}: ${filePath}:${lineNumber}`);
+      if (id==='async-path-boundaries' && lineNumber===23)
+        assert.ok(match.trace.some(step=>step.filePath==='routes.mjs' && step.lineNumber===11 && /after validation/.test(step.action)));
+    }
+  }
+});
+
+test('stored text rendering is distinct from evaluation and helper effects require an invocation', async t => {
+  const fixtures=[...callbackPathControls,...storedTextControls,...frameworkControls,...orderedFrameworkControls];
+  const archives=new Map(fixtures.map(row=>[row.id,controlArchive(row.entries)]));
+  const f=await fixture(t,{fetchSource:async url=>new Response(archives.get(new URL(url).pathname.split('/')[2]))});
+  for(const {id,targets} of fixtures) {
+    const scan=await f.scan({repositoryUrl:`controls/${id}`});
+    assert.equal(scan.status,'COMPLETED',scan.error);
+    const report=scan.result.jsonReport;
+    const candidates=report.candidateDecisions.filter(row=>row.findingType==='TAINT_FLOW');
+    for(const [filePath,lineNumber,,expected] of targets) {
+      const decision=candidates.find(row=>row.filePath===filePath && row.lineNumber===lineNumber);
+      assert.equal(decision?.verdict,expected,`${id} ${filePath}:${lineNumber}`);
+      if(id==='callback-path-changes' && expected==='NEEDS_REVIEW')
+        assert.ok(decision.trace.some(step=>/change inside a helper or callback/.test(step.action)));
+      if(id==='imported-file-change' && expected==='NEEDS_REVIEW')
+        assert.ok(decision.trace.some(step=>step.filePath==='file-tools.ts' && step.lineNumber===2));
+      if(id==='commonjs-file-change')
+        assert.ok(decision.trace.some(step=>step.filePath==='file-tools.js' && step.lineNumber===2));
+      if(id==='express-route-chain' && expected==='NEEDS_REVIEW')
+        assert.ok(decision.trace.some(step=>step.filePath==='router.mjs' && step.lineNumber===12));
+      if(id==='framework-rendering' && expected==='DISMISSED')
+        assert.ok(decision.trace.some(step=>lineNumber===11 ? step.lineNumber===6 && /text\/plain/.test(step.action) :
+          /escap.*text node/.test(step.action)));
+      if(id==='named-express-order' && expected==='DISMISSED')
+        assert.ok(decision.trace.some(step=>step.filePath==='router.ts' && /text\/plain/.test(step.action)));
+      if(id.startsWith('two-') && expected==='NEEDS_REVIEW')
+        assert.ok(decision.trace.some(step=>/^file-tools\.[jt]s$/.test(step.filePath ?? '') && step.lineNumber===2 &&
+          /change inside a helper/.test(step.action)));
+      if(id==='escaped-template-files' && expected==='DISMISSED')
+        assert.ok(decision.trace.some(step=>step.filePath==='views/profile.ejs' && step.lineNumber===2 &&
+          /escap.*text node/.test(step.action)));
+      if(id==='pug-rendering' && expected==='DISMISSED')
+        assert.ok(decision.trace.some(step=>step.filePath?.endsWith('.pug') && /Pug escapes/.test(step.action)));
+      if(id==='pug-compiled-source' && lineNumber===10) {
+        assert.equal(decision.ruleId,'PUG_DYNAMIC_TEMPLATE_SOURCE');
+        assert.ok(decision.trace.some(step=>step.filePath==='views/profile.pug' && step.lineNumber===1));
+        assert.ok(decision.trace.some(step=>step.filePath==='templates.ts' && step.lineNumber===9));
+      }
+      if(id==='pug-compiled-source' && lineNumber===17) {
+        assert.equal(decision.ruleId,'PUG_RENDER_LOCALS');
+        assert.ok(!decision.trace.some(step=>/into template source/.test(step.action)));
+      }
+      if(id==='pug-replacement-guard') {
+        assert.ok(decision.trace.some(step=>step.lineNumber===7 && /prepends a fixed string/.test(step.action)));
+        assert.ok(decision.trace.some(step=>step.lineNumber===9 && /truthy/.test(step.action)));
+      }
+      if(id==='pug-fixed-on-every-branch') {
+        assert.equal(decision.ruleId,'PUG_RENDER_LOCALS');
+        assert.ok(decision.trace.some(step=>step.filePath==='templates.ts' && step.lineNumber===8 &&
+          /Compile the source independently/.test(step.action)));
+        assert.ok(decision.trace.some(step=>step.filePath==='views/profile.pug' && /escaped in a text node/.test(step.action)));
+        assert.ok(decision.trace.some(step=>step.lineNumber===lineNumber && /only as a render local/.test(step.action)));
+      }
+    }
+    assert.ok(!report.findings.some(({finding})=>finding.findingType==='TAINT_FLOW'));
+  }
+});
+
+test('imported middleware, mounted routers and EJS includes preserve evidence across files', async t => {
+  const fixtures=[...mountedFrameworkControls,...missedFlowControls];
+  const archives=new Map(fixtures.map(row=>[row.id,controlArchive(row.entries)]));
+  const f=await fixture(t,{fetchSource:async url=>new Response(archives.get(new URL(url).pathname.split('/')[2]))});
+  for(const {id,targets} of fixtures) {
+    const scan=await f.scan({repositoryUrl:`controls/${id}`});
+    assert.equal(scan.status,'COMPLETED',scan.error);
+    const report=scan.result.jsonReport;
+    const verdicts=[...report.findings.map(({finding})=>({...finding,...finding.verification})),...report.candidateDecisions];
+    for(const [filePath,lineNumber,,expected] of targets) {
+      const row=verdicts.find(candidate=>candidate.findingType==='TAINT_FLOW' && candidate.filePath===filePath && candidate.lineNumber===lineNumber);
+      assert.equal(row?.verdict ?? 'UNFLAGGED',expected,`${id} ${filePath}:${lineNumber}`);
+      if(expected==='DISMISSED' && id==='ejs-layout-includes') {
+        assert.ok(row.trace.some(step=>step.filePath==='views/layout.ejs' && step.lineNumber===2));
+        assert.ok(row.trace.some(step=>step.filePath==='views/partials/content.ejs' && /literal EJS include/.test(step.action)));
+        assert.ok(row.trace.some(step=>step.filePath==='views/partials/name.ejs' && step.lineNumber===2));
+      }
+      if(expected==='DISMISSED' && mountedFrameworkControls.some(row=>row.id===id) && id!=='ejs-layout-includes')
+        assert.ok(row.trace.some(step=>/^headers\.[jt]s$/.test(step.filePath ?? '') && step.lineNumber===1));
+      if(id==='mongo-constructor-predicate' && expected==='VERIFIED')
+        assert.ok(row.trace.some(step=>step.filePath==='route.js' && step.lineNumber===5));
+    }
+    assert.equal(report.findings.filter(({finding})=>finding.findingType==='TAINT_FLOW').length,
+      targets.filter(([, , , verdict])=>verdict==='VERIFIED').length);
+  }
+});
+
+test('held-out layout and registration paths require evidence before dismissal', async t => {
+  const archives = new Map(heldOutFrameworkControls.map(row=>[row.id,controlArchive(row.entries)]));
+  const f = await fixture(t,{fetchSource:async url=>new Response(archives.get(new URL(url).pathname.split('/')[2]))});
+  for(const {id,targets} of heldOutFrameworkControls) {
+    const scan = await f.scan({repositoryUrl:`controls/${id}`});
+    assert.equal(scan.status,'COMPLETED',scan.error);
+    const report = scan.result.jsonReport;
+    for(const [filePath,lineNumber,,expected] of targets) {
+      const row = report.candidateDecisions.find(candidate=>candidate.findingType==='TAINT_FLOW' &&
+        candidate.filePath===filePath && candidate.lineNumber===lineNumber);
+      assert.equal(row?.verdict,expected,`${id} ${filePath}:${lineNumber}`);
+      if(expected==='DISMISSED' && id==='held-out-ejs-selection')
+        assert.ok(row.trace.some(step=>step.filePath==='views/partial.ejs' && step.lineNumber===1));
+    }
+    assert.ok(!report.findings.some(({finding})=>finding.findingType==='TAINT_FLOW'));
+  }
+});
+
+test('fluent routes, callback arrays and bounded EJS selectors retain their proof locations', async t => {
+  const archives = new Map(fluentSelectorControls.map(row=>[row.id,controlArchive(row.entries)]));
+  const f = await fixture(t,{fetchSource:async url=>new Response(archives.get(new URL(url).pathname.split('/')[2]))});
+  for(const {id,targets} of fluentSelectorControls) {
+    const scan = await f.scan({repositoryUrl:`controls/${id}`});
+    assert.equal(scan.status,'COMPLETED',scan.error);
+    const report = scan.result.jsonReport;
+    for(const [filePath,lineNumber,,expected] of targets) {
+      const row = report.candidateDecisions.find(candidate=>candidate.findingType==='TAINT_FLOW' &&
+        candidate.filePath===filePath && candidate.lineNumber===lineNumber);
+      assert.equal(row?.verdict,expected,`${id} ${filePath}:${lineNumber}`);
+      if(expected!=='DISMISSED') continue;
+      if(id==='finite-ejs-selection') {
+        const locations=row.trace.filter(step=>step.action==='Confirm the stored value is HTML-escaped in a template text node');
+        assert.deepEqual(locations.map(step=>step.filePath),
+          ['views/compact.ejs','views/partials/name.ejs',...(lineNumber===10 ? ['views/dense.ejs'] : [])]);
+        assert.ok(row.trace.some(step=>step.action==='Resolve the selector to its known EJS templates' &&
+          step.filePath===filePath && step.lineNumber===(lineNumber===9 ? 8 : 10)));
+        assert.ok(row.trace.some(step=>step.action==='Follow the literal EJS include' && step.filePath==='views/wide.ejs'));
+      } else {
+        assert.ok(row.trace.some(step=>step.action==='Follow Express callbacks in registration order' && step.filePath==='router.ts'));
+        assert.ok(row.trace.some(step=>step.lineNumber===4 && /text\/plain/.test(step.action)));
+      }
+    }
+    assert.ok(!report.findings.some(({finding})=>finding.findingType==='TAINT_FLOW'));
+  }
+});
+
+test('detached routes use creation order and frozen template tables require the same checked key', async t => {
+  const archives = new Map(routeTableControls.map(row=>[row.id,controlArchive(row.entries)]));
+  const f = await fixture(t,{fetchSource:async url=>new Response(archives.get(new URL(url).pathname.split('/')[2]))});
+  for(const {id,targets} of routeTableControls) {
+    const scan = await f.scan({repositoryUrl:`controls/${id}`});
+    assert.equal(scan.status,'COMPLETED',scan.error);
+    const report = scan.result.jsonReport;
+    for(const [filePath,lineNumber,,expected] of targets) {
+      const row = report.candidateDecisions.find(candidate=>candidate.findingType==='TAINT_FLOW' &&
+        candidate.filePath===filePath && candidate.lineNumber===lineNumber);
+      assert.equal(row?.verdict,expected,`${id} ${filePath}:${lineNumber}`);
+      if(expected!=='DISMISSED') continue;
+      if(filePath==='router.ts') {
+        assert.ok(row.trace.some(step=>step.action==='Locate the Express route creation in middleware order' &&
+          step.filePath===filePath && step.lineNumber===8));
+        assert.ok(row.trace.some(step=>step.action==='Follow Express callbacks in registration order' &&
+          step.lineNumber===(id==='express-created-between-middleware' ? 10 : 9)));
+        assert.ok(row.trace.some(step=>step.lineNumber===4 && /text\/plain/.test(step.action)));
+      } else {
+        assert.ok(row.trace.some(step=>step.action==='Confirm the frozen EJS table contains literal view names' && step.lineNumber===4));
+        assert.ok(row.trace.some(step=>step.action==='Verify the same string key is checked before lookup' &&
+          step.lineNumber==={13:12,15:14,23:22}[lineNumber]));
+        assert.ok(row.trace.some(step=>step.filePath==='views/partials/name.ejs' && step.lineNumber===2));
+        assert.ok(row.trace.some(step=>step.filePath==='views/compact.ejs' && step.lineNumber===1));
+      }
+    }
+    assert.ok(!report.findings.some(({finding})=>finding.findingType==='TAINT_FLOW'));
+  }
+});
+
+test('only modeled HTML filtering proves stored request data can reach evaluation', async t => {
+  const f=await fixture(t);
+  await writeFile(join(f.scanRoot,'filters.ts'),[
+    'import sanitize from "sanitize-html";',
+    'export const filter = (text: string) => sanitize(text);',
+    'export const removeTags = (text: string) => text.replace(/<[^>]*>/g, "");',
+    'export const opaque = (text: string) => checkPolicy(text);',
+  ].join('\n'));
+  await writeFile(join(f.scanRoot,'model.ts'),[
+    'import { Model, DataTypes } from "sequelize";',
+    'import * as filters from "./filters";',
+    'export class Entry extends Model {}',
+    'Entry.init({ html: { type: DataTypes.STRING, set(value: string) {',
+    '  if (config.has(config.filter)) { value = filters.filter(value); }',
+    '  else { value = filters.removeTags(value); }',
+    '  this.setDataValue("html", value);',
+    '} }, checked: { type: DataTypes.STRING, set(value: string) {',
+    '  value = filters.opaque(value); this.setDataValue("checked", value);',
+    '} } }, {});',
+  ].join('\n'));
+  await writeFile(join(f.scanRoot,'write.ts'),[
+    'import { Entry } from "./model";','export async function save(req) {',
+    ' const item = await Entry.findByPk(req.params.id);',
+    ' await item.update({html: req.body.html, checked: req.body.checked});','}',
+  ].join('\n'));
+  await writeFile(join(f.scanRoot,'read.ts'),[
+    'import { Entry } from "./model";','export async function show(req,res) {',
+    ' const item = await Entry.findByPk(req.params.id);',' const html = item.html;',
+    ' const checked = item.checked;',' eval(html);',' eval(checked);',
+    ' res.type("text/plain");',' res.send(html);','}',
+  ].join('\n'));
+  const report=(await f.scan()).result.jsonReport;
+  const verified=report.findings.find(({finding})=>finding.filePath==='read.ts' && finding.lineNumber===6)?.finding;
+  assert.equal(verified?.verification.verdict,'VERIFIED');
+  assert.ok(verified.verification.trace.some(step=>step.filePath==='model.ts' && step.lineNumber===4));
+  assert.equal(report.candidateDecisions.find(row=>row.filePath==='read.ts' && row.lineNumber===7)?.verdict,'NEEDS_REVIEW');
+  assert.equal(report.candidateDecisions.find(row=>row.filePath==='read.ts' && row.lineNumber===9)?.verdict,'DISMISSED');
+});
+
+test('stored flow review joins a request write and later read by model and field', async t => {
+  const f=await fixture(t);
+  await writeFile(join(f.scanRoot,'model.ts'),[
+    'import { Model, DataTypes } from "sequelize";',
+    'class Entry extends Model {}',
+    'Entry.init({ name: { type: DataTypes.STRING, set(value) { this.setDataValue("name", filter(value)); } },',
+    '  title: {type: DataTypes.STRING} }, {});',
+    'export { Entry as Entries };'
+  ].join('\n'));
+  await writeFile(join(f.scanRoot,'save.ts'),[
+    'import { Entries } from "./model";',
+    'export async function save(req) {',
+    '  const item = await Entries.findByPk(req.params.id);',
+    '  await item.update({name: req.body.name});',
+    '}'
+  ].join('\n'));
+  await writeFile(join(f.scanRoot,'load.ts'),[
+    'import { Entries } from "./model";',
+    'export async function load(req) {',
+    '  const item = await Entries.findByPk(req.params.id);',
+    '  const stored = item.name;',
+    '  eval(stored);',
+    '  eval(item.title);',
+    '}'
+  ].join('\n'));
+  const report=(await f.scan()).result.jsonReport;
+  const flows=report.candidateDecisions.filter(row=>row.findingType==='TAINT_FLOW' &&
+    row.trace.some(step=>step.action==='Find the request-body write to that field'));
+  assert.deepEqual(flows.map(row=>[row.filePath,row.lineNumber,row.verdict]),[['load.ts',5,'NEEDS_REVIEW']]);
+  assert.ok(flows[0].trace.some(step=>step.filePath==='save.ts' && step.lineNumber===4));
+  assert.ok(flows[0].trace.some(step=>step.filePath==='model.ts' && step.lineNumber===3));
+});
+
+test('filename transformations retain provenance and respect validation on the final value', async t => {
+  const f=await fixture(t);
+  await writeFile(join(f.scanRoot,'helpers.ts'),[
+    'export const shorten = (input: string) => {',
+    '  const marker = "marker";',
+    '  if (input.includes(marker)) { return input.substring(0, input.indexOf(marker)); }',
+    '  return input;',
+    '}'
+  ].join('\n'));
+  await writeFile(join(f.scanRoot,'route.ts'),[
+    'import path from "node:path";',
+    'import * as helpers from "./helpers";',
+    'function permitted(value: string) { return value.endsWith(".txt"); }',
+    'export function route(req, res) {',
+    '  let name = req.params.name;',
+    '  if (permitted(name)) {',
+    '    name = helpers.shorten(name);',
+    '    res.sendFile(path.resolve("/public", name));',
+    '    const final = path.resolve("/public", name);',
+    '    if (!final.startsWith("/public" + path.sep)) return;',
+    '    res.sendFile(final);',
+    '  }',
+    '}'
+  ].join('\n'));
+  const report=(await f.scan()).result.jsonReport;
+  const results=report.findings.map(row=>row.finding).filter(row=>row.findingType==='TAINT_FLOW');
+  assert.deepEqual(results.map(row=>row.lineNumber),[8]);
+  assert.ok(results[0].verification.trace.some(step=>step.filePath==='helpers.ts'));
+  assert.equal(report.candidateDecisions.find(row=>row.lineNumber===11)?.verdict,'DISMISSED');
+});
+
+test('XML-RPC dispatch traces a request-backed decoder to its literal methods', async t => {
+  const f=await fixture(t);
+  const endpoint=input=>[
+    'const Decoder = require("xmlrpc/lib/deserializer");',
+    'const { Readable } = require("node:stream");',
+    'const http = require("node:https");',
+    'const table = { "lookup": function(values, done) { http.get(values.toString()); } };',
+    'function route(req, res) {',
+    '  const source = new Readable();',
+    `  source.push(${input});`,
+    '  source.push(null);',
+    '  const decoder = new Decoder();',
+    '  decoder.deserializeMethodCall(source, function (error, method, values) {',
+    '    if (error) return;',
+    '    const handler = table[method];',
+    '    if (handler) { log(); }',
+    '    handler(values, done);',
+    '  });',
+    '}'
+  ].join('\n');
+  await writeFile(join(f.scanRoot,'rpc.js'),endpoint('req.body'));
+  await writeFile(join(f.scanRoot,'fixed.js'),endpoint('"internal message"'));
+  const {findings}=(await f.scan()).result.jsonReport;
+  const flows=findings.map(row=>row.finding).filter(row=>row.findingType==='TAINT_FLOW');
+  assert.deepEqual(flows.map(row=>[row.filePath,row.lineNumber,row.sink]),[['rpc.js',4,'https.get']]);
+  assert.ok(flows[0].verification.trace.some(step=>step.lineNumber===7 && step.source==='req.body'));
+});
+
 test('key-free branch protection checks the scanned commit and preserves history on incomplete metadata', async t => {
   const commit = 'b'.repeat(40);
   const archive = tar([['pax_global_header','g','52 comment=' + commit + '\n'], ['repo/index.js','0','export const ok = true;']]);
@@ -1211,10 +1911,43 @@ const yarnModern = [
 ].join('\n');
 const lockManifest = JSON.stringify({name:'fixture', dependencies:{'@scope/widget':'^1.0.0'}});
 
+test('Yarn builtin patches bind to an exact registry base and report base advisory evidence', async t => {
+  const f=await fixture(t,{advisoryLookup:true,fetchOsv(request,options){
+    if (request.includes('/v1/vulns/')) return new Response(null,{status:404});
+    assert.deepEqual(JSON.parse(options.body).queries,[{package:{name:'typescript',ecosystem:'npm'},version:'5.9.3'}]);
+    return Response.json({results:[{vulns:[{id:'YARN-PATCH-FIXTURE'}]}]});
+  }});
+  await writeFile(join(f.scanRoot,'package.json'),JSON.stringify({name:'sample',dependencies:{typescript:'^5.9.0'}}));
+  const lock=join(f.scanRoot,'yarn.lock');
+  const content=[
+    '__metadata:', '  version: 10', '"sample@workspace:.":', '  version: 0.0.0-use.local',
+    '  resolution: "sample@workspace:."', '  dependencies:', '    typescript: "npm:^5.9.0"',
+    '"typescript@npm:^5.9.0":','  version: 5.9.3','  resolution: "typescript@npm:5.9.3"',
+    '"typescript@patch:typescript@npm%3A^5.9.0#optional!builtin<compat/typescript>":','  version: 5.9.3',
+    '  resolution: "typescript@patch:typescript@npm%3A5.9.3#optional!builtin<compat/typescript>::version=5.9.3&hash=5786d5"'
+  ].join('\n');
+  await writeFile(lock,content);
+  const first=(await f.scan()).result.jsonReport;
+  assert.equal(first.advisoryStatus,'COMPLETE');
+  assert.deepEqual(first.lockedDependencies.patches,[{filePath:'yarn.lock',name:'typescript',version:'5.9.3',builtin:'compat/typescript',hash:'5786d5'}]);
+  assert.match(first.findings[0].finding.verification.reason,/registry base version/);
+  await writeFile(lock,content.replace('::version=5.9.3','::version=5.9.2'));
+  const mismatch=(await f.scan()).result.jsonReport;
+  assert.equal(mismatch.advisoryStatus,'PARTIAL');
+  assert.equal(mismatch.lockedDependencies.patches,undefined);
+  await writeFile(lock,content);
+  await writeFile(join(f.scanRoot,'.yarnrc.yml'),'plugins:\n  - path: ./local-plugin.cjs');
+  const custom=(await f.scan()).result.jsonReport;
+  assert.equal(custom.advisoryStatus,'PARTIAL');
+  assert.equal(custom.lockedDependencies.patches,undefined);
+});
+
 for (const [format, filename, contents] of [
   ['pnpm-9','pnpm-lock.yaml',pnpmFixture],
   ['yarn-1','yarn.lock',yarnClassic],
-  ['yarn-8','yarn.lock',yarnModern]
+  ['yarn-8','yarn.lock',yarnModern],
+  ['yarn-10','yarn.lock',yarnModern.replace('version: 8','version: 10')
+    .replace('cacheKey: 10c0', 'cacheKey: 10') + '\n  conditions: os=linux & cpu=x64\n']
 ]) test(format + ' reads direct and transitive locked versions and exports CycloneDX without OSV', async t => {
   const f = await fixture(t, {fetchOsv() { throw new Error('External advisory lookup is disabled'); }});
   await writeFile(join(f.scanRoot, 'package.json'), lockManifest);
@@ -1416,6 +2149,711 @@ test('Git history keeps valid results and reports partial coverage for truncated
   assert.equal((await fetch(f.url + '/scan/' + job.id + '/gate')).status, 200);
 });
 
+test('account response rules distinguish shared caches and target role from caller checks', async t => {
+  const f=await fixture(t);
+  const cached=(name,key,control='public, max-age=60')=>[
+    `${name}: async (req,res) => {`,
+    '  const token = req.headers.authorization.split(" ")[1];',
+    '  const decoded = jwt.verify(token, process.env.JWT_SECRET);',
+    `  const key = ${key};`,
+    '  const cached = cache.get(key);',
+    '  if (cached && cached.expiresAt > Date.now()) { return res.send(cached.body); }',
+    '  const user = await User.findOne({username: decoded.user});',
+    '  const body = {username: user.username, email: user.email};',
+    '  cache.set(key, {body, expiresAt: Date.now()+500});',
+    `  res.set("Cache-Control", "${control}");`,
+    '  res.send(body);','},',
+  ];
+  const display=(name,guard)=>[
+    `${name}: async (req,res) => {`,...guard,
+    '  const user = await User.findById(req.params.id);',
+    '  if (!user) return res.status(404).send("missing");',
+    '  const profile = {username: user.username};',
+    '  if (user.admin) { profile.email = user.email; }',
+    '  res.send(profile);','},',
+  ];
+  await writeFile(join(f.scanRoot,'controller.cjs'),[
+    'const jwt = require("jsonwebtoken");','const cache = new Map();','module.exports = {',
+    ...cached('shared','req.originalUrl'),...cached('scoped','req.originalUrl + decoded.user'),
+    ...cached('privateCache','req.originalUrl','private, no-store'),
+    ...display('target',[]),...display('owned',['  if (req.decoded.user !== req.params.id) return res.status(403).send("denied");']),
+    '};',
+  ].join('\n'));
+  await writeFile(join(f.scanRoot,'auth.cjs'),[
+    'const jwt = require("jsonwebtoken");','module.exports = { token: (req,res,next) => {',
+    '  const result = jwt.verify(req.headers.authorization, process.env.JWT_SECRET);',
+    '  req.decoded = result;','  next();','}};',
+  ].join('\n'));
+  await writeFile(join(f.scanRoot,'routes.cjs'),[
+    'const auth = require("./auth.cjs").token;','const handler = require("./controller.cjs");','module.exports = (router) => {',
+    '  router.route("/profile/:id").get(auth, handler.target);',
+    '  router.route("/account/:id").get(auth, handler.owned);','};',
+  ].join('\n'));
+  const report=(await f.scan()).result.jsonReport;
+  const policy=report.findings.map(({finding})=>finding).filter(row=>row.ruleId);
+  assert.deepEqual(policy.map(row=>[row.ruleId,row.lineNumber]),[
+    ['SHARED_PROFILE_CACHE',14],['TARGET_ROLE_PROFILE_DISCLOSURE',45],
+  ]);
+  assert.ok(policy[1].verification.trace.some(step=>step.filePath==='routes.cjs'));
+  assert.ok(policy[1].verification.trace.some(step=>step.filePath==='auth.cjs'));
+});
+
+test('account writes and native MongoDB predicates distinguish authorization and structured filters', async t => {
+  const f=await fixture(t);
+  const write=(name,guard,query)=>[
+    `${name}: async (req,res) => {`,...guard,
+    `  const user = await User.findOneAndUpdate(${query}, {$set:{bio: req.body.bio}});`,
+    '  res.json({username: user.username});','},',
+  ];
+  const reset=(name,guard)=>[
+    `${name}: async (req,res) => {`,
+    '  const { userId, newPassword } = req.body;',
+    '  if (!userId || !newPassword) return res.status(400).send("missing");',...guard,
+    '  const user = await User.findById(userId);',
+    '  if (!user) return res.status(404).send("missing");',
+    '  user.password = await bcrypt.hash(newPassword, 10);',
+    '  await user.save();','  res.json({success:true});','},',
+  ];
+  await writeFile(join(f.scanRoot,'model.js'),
+    'const mongoose = require("mongoose"); module.exports = mongoose.model("User", schema);');
+  await writeFile(join(f.scanRoot,'controller.js'),[
+    'const User = require("./model");','const bcrypt = require("bcrypt");','module.exports = {',
+    ...write('other',[],'{_id:req.params.id}'),
+    ...write('own',[],'{_id:req.decoded.user}'),
+    ...write('ownedFilter',[],'{_id:req.params.id, owner:req.decoded.user}'),
+    ...write('guarded',['  if (req.params.id !== req.decoded.user) return res.sendStatus(403);'],'{_id:req.params.id}'),
+    ...reset('reset',[]).map(line=>line.includes('res.json({success:true})') ?
+      '  res.send({success:true,username:user.username});' : line),
+    ...reset('checked',['  if (!(await consumeRecoveryProof(userId, req.body.proof))) return res.sendStatus(403);']),
+    '};',
+  ].join('\n'));
+  await writeFile(join(f.scanRoot,'auth.js'),
+    'const jwt = require("jsonwebtoken"); module.exports = { token: (req,res,next) => { const decoded = jwt.verify(req.headers.authorization, secret); req.decoded = decoded; next(); }};');
+  await writeFile(join(f.scanRoot,'routes.js'),[
+    'const auth = require("./auth").token;', 'const handler = require("./controller");', 'module.exports = (r) => {',
+    ...['other','own','ownedFilter','guarded','reset','checked'].map(name=>`r.route("/${name}").post(auth, handler.${name});`),
+    '};',
+  ].join('\n'));
+  await writeFile(join(f.scanRoot,'package.json'),JSON.stringify({dependencies:{mongodb:'6.21.0'}}));
+  const route=(name,queries)=>[
+    `async function ${name}(req,res) {`,
+    '  const connection = new MongoClient(process.env.DATABASE_URL);',
+    '  const db = connection.db("main");',
+    '  const posts = db.collection("posts");',
+    ...queries,'}',
+  ];
+  await writeFile(join(f.scanRoot,'search.js'),[
+    'const { MongoClient } = require("mongodb");',
+    ...route('raw',[
+      '  let term = req.query.name;',
+      '  const filter = { $where: `this.name === ${term}` };',
+      '  term = "constant";',
+      '  const records = await posts.find(filter).toArray();',
+      '  res.send(records);',
+    ]),
+    ...route('direct', ['  return posts.find({ "$where": req.query.expression });']),
+    ...route('structured',[
+      '  const term = req.query.name;',
+      '  if (typeof term !== "string") return res.sendStatus(400);',
+      '  return posts.find({ type: "public", name: { $eq: term } });',
+    ]),
+    ...route('changed',[
+      '  let term = "constant";',
+      '  const filter = { $where: term };',
+      '  term = req.query.name;',
+      '  return posts.find(filter);',
+    ]),
+    'function unrelated(req,res) { return custom.find({ $where: req.query.expression }); }',
+  ].join('\n'));
+  const result=(await f.scan()).result;
+  const report=result.jsonReport;
+  const wanted=['ACCOUNT_WRITE_WITHOUT_OWNERSHIP','MONGODB_RAW_PREDICATE','PASSWORD_RESET_WITHOUT_ACCOUNT_PROOF'];
+  const hits=report.findings.map(row=>row.finding).filter(row=>wanted.includes(row.ruleId));
+  assert.deepEqual(hits.map(row=>row.ruleId).sort(),[wanted[0],wanted[1],wanted[1],wanted[2]]);
+  assert.deepEqual(hits.filter(row=>row.ruleId===wanted[1]).map(row=>row.lineNumber).sort((a,b)=>a-b),[9,16]);
+  assert.ok(hits.find(row=>row.ruleId===wanted[0]).verification.trace.some(step=>step.filePath==='auth.js'));
+  assert.ok(!report.candidateDecisions.some(row=>wanted.includes(row.ruleId) && row.verdict==='NEEDS_REVIEW'));
+  const related=report.candidateDecisions.filter(row=>row.relatedFinding);
+  assert.deepEqual(related.map(row=>row.relatedFinding.ruleId).sort(),[wanted[1],wanted[2]]);
+  assert.ok(related.every(row=>row.verdict==='NEEDS_REVIEW' && hits.some(hit=>hit.id===row.relatedFinding.id)));
+  assert.match(result.markdownReport,/Related verified finding MONGODB\\_RAW\\_PREDICATE/);
+  await rename(join(f.scanRoot,'search.js'),join(f.scanRoot,'renamed.js'));
+  const moved=(await f.scan()).result.jsonReport;
+  const original=related.find(row=>row.filePath==='search.js').relatedFinding;
+  const linked=moved.candidateDecisions.find(row=>row.filePath==='renamed.js' && row.relatedFinding).relatedFinding;
+  assert.equal(linked.id,original.id);
+  assert.equal(linked.filePath,'renamed.js');
+});
+
+test('metadata checks follow the exact read path and distinguish a change from possible runtime drift', async t => {
+  const f=await fixture(t);
+  await writeFile(join(f.scanRoot,'read.mjs'),[
+    'import fs from "node:fs/promises";',
+    'import path from "node:path";',
+    'async function changed(req,res) {',
+    '  const target = path.resolve("/public", req.params.name);',
+    '  if (await fs.stat(target)) {',
+    '    await fs.rename("/staging/file", target);',
+    '    return await fs.readFile(target);',
+    '  }','}',
+    'async function separate(req,res) {',
+    '  const key = req.params.name;',
+    '  if (await fs.stat("./items/" + key + ".txt")) {',
+    '    return await fs.readFile("./items/" + key + ".txt");',
+    '  }','}',
+    'async function other(req,res) {',
+    '  const key = req.params.name;',
+    '  if (await fs.stat("./items/" + key + ".txt")) {',
+    '    return await fs.readFile("./items/" + key + ".xml");',
+    '  }','}',
+  ].join('\n'));
+  await writeFile(join(f.scanRoot,'compiler.mjs'),[
+    'async function compile(req,res) {',
+    '  const pug = (await import("pug")).default;',
+    '  pug.compile("p= name");',
+    '  pug.compile(req.body.source);','}',
+  ].join('\n'));
+  const {jsonReport:report}=(await f.scan()).result;
+  const candidates=report.candidateDecisions.filter(row=>row.filePath==='read.mjs');
+  assert.ok(candidates.find(row=>row.lineNumber===7)?.trace.some(step=>step.lineNumber===6 && /filesystem change/.test(step.action)));
+  assert.ok(candidates.find(row=>row.lineNumber===13)?.trace.some(step=>step.lineNumber===12 && /earlier filesystem check/.test(step.action)));
+  assert.ok(!candidates.find(row=>row.lineNumber===19)?.trace.some(step=>/earlier filesystem check/.test(step.action)));
+  const pug=report.findings.map(row=>row.finding).filter(row=>row.ruleId==='PUG_DYNAMIC_TEMPLATE_SOURCE');
+  assert.deepEqual(pug.map(row=>row.lineNumber),[4]);
+});
+
+test('archive path checks and open file handles preserve separate destination evidence', async t => {
+  const f=await fixture(t);
+  const extract=(name,guard,destination)=>[
+    `async function ${name}(bytes) {`,
+    '  const index = await zip.Open.buffer(bytes);',
+    '  for (const member of index.files) {',
+    '    const leaf = member.path;',
+    '    const target = path.resolve("reports/" + leaf);',
+    `    if (${guard}) {`,
+    `      await pipeline(member.stream(), fs.createWriteStream(${destination}));`,
+    '    }','  }','}',
+  ];
+  const weak='target.includes(path.resolve("."))';
+  await writeFile(join(f.scanRoot,'archive.mjs'),[
+    'import fs from "node:fs";','import path from "node:path";',
+    'import zip from "unzipper";','import { pipeline } from "node:stream/promises";',
+    ...extract('weakBoundary',weak,'"reports/" + leaf'),
+    ...extract('scopedBoundary','target.startsWith(path.resolve("reports") + path.sep)','target'),
+    ...extract('fixedDestination',weak,'"reports/fixed.txt"'),
+    'async function upload(req,res) {',
+    '  await weakBoundary(req.file.buffer);',
+    '  await scopedBoundary(req.file.buffer);',
+    '  await fixedDestination(req.file.buffer);','}',
+  ].join('\n'));
+  await writeFile(join(f.scanRoot,'handles.mjs'),[
+    'import fs from "node:fs/promises";',
+    'async function sameHandle(req,res) {',
+    '  const entry = await fs.open(req.query.path, "r");',
+    '  try {',
+    '    if ((await entry.stat()).isFile()) {',
+    '      await entry.readFile();',
+    '    }',
+    '  } finally { await entry.close(); }','}',
+    'async function reopenedPath(req,res) {',
+    '  const entry = await fs.open(req.query.path, "r");',
+    '  try {',
+    '    if ((await entry.stat()).isFile()) {',
+    '      await fs.readFile(req.query.path);',
+    '    }',
+    '  } finally { await entry.close(); }','}',
+  ].join('\n'));
+  const report=(await f.scan()).result.jsonReport;
+  const findings=report.findings.map(row=>row.finding);
+  const archived=findings.filter(row=>row.filePath==='archive.mjs' && row.findingType==='TAINT_FLOW');
+  assert.deepEqual(archived.map(row=>[row.ruleId,row.lineNumber]),[['ARCHIVE_WRITE_OUTSIDE_EXTRACTION_ROOT',11]]);
+  assert.ok(archived[0].verification.trace.some(step=>/uploaded file buffer/.test(step.action)));
+  const handles=report.candidateDecisions.filter(row=>row.ruleId==='OPEN_FILE_HANDLE_READ');
+  assert.deepEqual(handles.map(row=>[row.lineNumber,row.verdict]),[[6,'DISMISSED']]);
+  assert.ok(findings.some(row=>row.filePath==='handles.mjs' && row.lineNumber===3 && row.sink==='fs.open'));
+  assert.ok(findings.some(row=>row.filePath==='handles.mjs' && row.lineNumber===14 && row.sink==='fs.readFile'));
+});
+
+test('archive extraction stays separate from read-only metadata', async t => {
+  const f=await fixture(t);
+  await writeFile(join(f.scanRoot,'compose.yml'),[
+    'services:',
+    '  app:',
+    '    build: .',
+    '    volumes:',
+    '      - ./metadata:/app/metadata:ro',
+    '      - extraction:/var/lib/uploads',
+    'volumes:',
+    '  extraction: {}',
+  ].join('\n'));
+  await writeFile(join(f.scanRoot,'archive.mjs'),[
+    'import fs from "node:fs";',
+    'import path from "node:path";',
+    'import zip from "unzipper";',
+    'import { pipeline } from "node:stream/promises";',
+    '',
+    'async function extract(bytes) {',
+    '  const directory = await zip.Open.buffer(bytes);',
+    '  for (const entry of directory.files) {',
+    '    const leaf = entry.path;',
+    '    if (!/^[A-Za-z0-9_-]+\\.yml$/.test(leaf) || entry.type !== "File") continue;',
+    '    const destination = path.resolve("/var/lib/uploads/", leaf);',
+    '    if (!destination.startsWith("/var/lib/uploads" + path.sep)) continue;',
+    '    await pipeline(entry.stream(), fs.createWriteStream(destination, { flags: "wx" }));',
+    '  }',
+    '}',
+    '',
+    'async function upload(req,res) { await extract(req.file.buffer); }',
+    'function readMetadata() { return fs.readFileSync("/app/metadata/manifest.yml", "utf8"); }',
+  ].join('\n'));
+
+  const metadata=join(f.scanRoot,'metadata'), extraction=join(f.scanRoot,'extraction');
+  await mkdir(metadata);
+  await mkdir(extraction);
+  const installed=join(metadata,'manifest.yml'), uploaded=join(extraction,'manifest.yml');
+  const trusted='version: packaged\n', incoming='version: uploaded\n';
+  await writeFile(installed,trusted);
+  await chmod(installed,0o444);
+  try {
+    const syntheticArchive=controlArchive([['repo/manifest.yml','0',incoming]]);
+    const snapshot=await readSource(normalizeInput({repositoryUrl:'controls/extraction'}),{fetchSource:()=>new Response(syntheticArchive)});
+    assert.deepEqual(snapshot.files,[{path:'manifest.yml',text:incoming}]);
+    await writeFile(uploaded,snapshot.files[0].text,{flag:'wx'});
+    await assert.rejects(writeFile(uploaded,'replacement',{flag:'wx'}),{code:'EEXIST'});
+    await t.test('metadata rejects a write-open', {skip:process.getuid?.()===0 && 'Permission check requires a non-root process'}, async () => {
+      await assert.rejects(async()=>{
+        const handle=await open(installed,'r+');
+        await handle.close();
+      },{code:/^(?:EACCES|EPERM|EROFS)$/});
+    });
+    assert.equal(await readFile(installed,'utf8'),trusted);
+    assert.equal(await readFile(uploaded,'utf8'),incoming);
+
+    const job=await f.scan();
+    assert.equal(job.status,'COMPLETED',job.error);
+    const report=job.result.jsonReport;
+    const archiveFile=report.coverage.find(row=>row.filePath==='archive.mjs');
+    assert.ok(archiveFile?.completed.includes('TAINT_FLOW'));
+    assert.ok(!report.findings.some(({finding})=>finding.filePath==='archive.mjs'));
+    assert.ok(!report.candidateDecisions.some(row=>row.filePath==='archive.mjs' && row.verdict==='NEEDS_REVIEW'));
+  } finally {
+    await chmod(installed,0o644);
+  }
+});
+
+test('library checks distinguish final archive paths, compiler options and escaped Pug locals', async t => {
+  const f=await fixture(t);
+  const archive=(guard='')=>[
+    'const { createWriteStream, promises: disk } = require("node:fs");',
+    'const path = require("node:path");',
+    'const zip = require("yauzl");',
+    'const readLink = require("get-stream");',
+    'const open = promisify(zip.open);',
+    'class Reader {',
+    '  async extract() {',
+    '    this.zipfile = await open(this.zipPath);',
+    '    this.zipfile.on("entry", async entry => {',
+    '      const folder = path.dirname(path.join(this.opts.dir, entry.fileName));',
+    '      const canonical = await disk.realpath(folder);',
+    '      const relative = path.relative(this.opts.dir, canonical);',
+    '      if (relative.split(path.sep).includes("..")) { throw new Error("Outside root"); }',
+    '      await this.writeEntry(entry);',
+    '    });',
+    '  }',
+    '  async writeEntry(entry) {',
+    '    const dest = path.join(this.opts.dir, entry.fileName);',
+    '    const data = await promisify(this.zipfile.openReadStream.bind(this.zipfile))(entry);',
+    '    if (entryIsLink) {',
+    '      const link = await readLink(data);',
+    '      await disk.symlink(link, dest);',
+    '    } else {',
+    guard,
+    '      await pipeline(data, createWriteStream(dest, { mode: mode }));',
+    '    }',
+    '  }',
+    '}',
+  ].join('\n');
+  await writeFile(join(f.scanRoot,'archive.js'),archive());
+  await writeFile(join(f.scanRoot,'protected-archive.js'),archive(
+    '      const existing = await disk.lstat(dest).catch(() => null); if (existing?.isSymbolicLink()) throw new Error("Unexpected link");'));
+
+  await mkdir(join(f.scanRoot,'compiler'));
+  await writeFile(join(f.scanRoot,'compiler','package.json'),'{"name":"pug-code-gen","version":"1.0.0"}');
+  await writeFile(join(f.scanRoot,'compiler','index.js'),[
+    'module.exports = function (ast, options) {',
+    '  return { options, generate() {',
+    '    return "function " + (this.options.templateName || "template") + "(locals) {return locals;}";',
+    '  }}.generate();',
+    '};',
+  ].join('\n'));
+  const compiler=guard=>[
+    'var generator = require("pug-code-gen");',
+    'function compileBody(str, options) {',
+    '  var js = (findReplacementFunc(plugins, "generateCode") || generator)(ast,{ templateName: options.templateName, });',
+    '  return {body: js};',
+    '}',
+    'exports.compileClientWithDependenciesTracked = function(str, options) {',
+    '  var options = options || {};',
+    '  str = String(str);',
+    ...guard,
+    '  var parsed = compileBody(str,{ templateName: options.name || "template", });',
+    '  return {body: parsed.body};',
+    '};',
+  ].join('\n');
+  await writeFile(join(f.scanRoot,'pug.js'),compiler([]));
+  await writeFile(join(f.scanRoot,'protected-pug.js'),compiler(['  if (!identifier.test(options.name)) throw new Error("Invalid name");']));
+  await mkdir(join(f.scanRoot,'views'));
+  await writeFile(join(f.scanRoot,'app.js'),[
+    'const app = require("express")();',
+    'app.set("view engine", "pug");',
+    'app.use((req,res,next) => { res.locals.user = req.user; next(); });',
+    'app.get("/", (req,res) => { res.render("profile"); });',
+  ].join('\n'));
+  await writeFile(join(f.scanRoot,'views','layout.pug'),'doctype html\nhtml\n  body\n    block content');
+  await writeFile(join(f.scanRoot,'views','profile.pug'),[
+    'extends layout','block content',
+    '  input(type="text", value=user.name)',
+    '  input(type="text", value!=user.code)',
+    '  script.',
+    '    h1= user.code',
+  ].join('\n'));
+  const job=await f.scan(), report=job.result.jsonReport;
+  assert.equal(job.status,'COMPLETED',job.error);
+  const relevant=new Set(['ARCHIVE_FINAL_DESTINATION_SYMLINK','PUG_CLIENT_COMPILER_NAME']);
+  const matched=report.findings.map(row=>row.finding).filter(row=>relevant.has(row.ruleId));
+  assert.deepEqual(matched.map(row=>[row.filePath,row.ruleId]),[
+    ['archive.js','ARCHIVE_FINAL_DESTINATION_SYMLINK'],['pug.js','PUG_CLIENT_COMPILER_NAME']
+  ]);
+  assert.equal(report.candidateDecisions.filter(row=>row.ruleId==='ARCHIVE_CANONICAL_PARENT' && row.verdict==='DISMISSED').length,2);
+  const view=report.candidateDecisions.filter(row=>row.ruleId==='PUG_ESCAPED_FIXED_VIEW');
+  assert.deepEqual(view.map(row=>[row.filePath,row.lineNumber,row.verdict]),[['views/profile.pug',3,'DISMISSED']]);
+
+  await writeFile(join(f.scanRoot,'compiler','index.js'),[
+    'module.exports = generate;',
+    'function generate(tree,options) { return new Compiler(tree,options).compile(); }',
+    'function valid(name) { return /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(name); }',
+    'function Compiler(tree,options) {',
+    '  this.options = options = options || {};',
+    '  if (this.options.templateName && !valid(this.options.templateName)) { throw new Error("Invalid name"); }',
+    '}',
+    'Compiler.prototype.compile = function () {',
+    '  return "function " + (this.options.templateName || "template") + "(locals) {return locals;}";',
+    '};',
+  ].join('\n'));
+  const patched=(await f.scan()).result.jsonReport;
+  const checked=patched.candidateDecisions.filter(row=>row.ruleId==='PUG_CLIENT_COMPILER_IDENTIFIER_GUARD');
+  assert.deepEqual(checked.map(row=>[row.filePath,row.verdict]),[['pug.js','DISMISSED']]);
+  assert.ok(checked[0].trace.some(step=>step.filePath==='compiler/index.js' && step.lineNumber===6));
+  assert.ok(!patched.findings.some(row=>row.classification!=='RESOLVED' && row.finding.ruleId==='PUG_CLIENT_COMPILER_NAME'));
+});
+
+test('Pug client compiler reviews request-supplied names for explicit generator replacements', async t => {
+  const f=await fixture(t);
+  await writeFile(join(f.scanRoot,'client.js'),[
+    'const pug = require("pug");',
+    'function handle(req, res) {',
+    '  pug.compileClient("p Welcome", { name: req.query.name, plugins: [',
+    '    { generateCode(ast, options) { return renderPlugin(ast, options); } },',
+    '  ] });',
+    '  pug.compileClientWithDependenciesTracked("p Welcome", {',
+    '    "name": req.query.name, "plugins": [{ "generateCode": (ast, options) => renderPlugin(ast, options) }],',
+    '  });',
+    '  pug.compileClient("p Welcome", { name: req.query.name });',
+    '  pug.compileClient("p Welcome", { name: req.query.name, plugins: [{ preCodeGen(ast) { return ast; } }] });',
+    '  pug.compileClient("p Welcome", { name: "renderView", plugins: [{ generateCode(ast) { return renderPlugin(ast); } }] });',
+    '  pug.compileClient("p Welcome", { name: req.query.name, plugins: [{ settings: { generateCode(ast) { return renderPlugin(ast); } } }] });',
+    '  pug.compileClient(req.query.template);',
+    '}',
+  ].join('\n'));
+  const job=await f.scan();
+  assert.equal(job.status,'COMPLETED',job.error);
+  const report=job.result.jsonReport;
+  const reviews=report.candidateDecisions.filter(row=>row.ruleId==='PUG_CUSTOM_COMPILER_NAME');
+  assert.deepEqual(reviews.map(row=>[row.filePath,row.lineNumber,row.verdict]),[
+    ['client.js',3,'NEEDS_REVIEW'],['client.js',6,'NEEDS_REVIEW']
+  ]);
+  assert.deepEqual(reviews.map(row=>row.trace.find(step=>step.action.includes('replacement hook'))?.lineNumber),[4,7]);
+  const verified=report.findings.filter(({finding})=>finding.ruleId==='PUG_DYNAMIC_TEMPLATE_SOURCE');
+  assert.deepEqual(verified.map(({finding})=>[finding.lineNumber,finding.verification.verdict]),[[13,'VERIFIED']]);
+});
+
+test('ZIP.js caller writers distinguish archive link metadata from final-path protection', async t => {
+  const f=await fixture(t);
+  function source({skip=true,exclusive=true,validated=true,custom=false,memory=false,detached=false}={}) {
+    return [
+      'import { ZipReader as Reader, BlobReader } from "@zip.js/zip.js";',
+      'import fs from "node:fs";',
+      'import * as path from "node:path";',
+      'import * as stream from "node:stream";',
+      'async function extract(input, tempPrefix) {',
+      '  const root = await fs.promises.mkdtemp(tempPrefix);',
+      '  const reader = new Reader(input);',
+      detached ? '  const entries = await reader.getEntries();\n  for (const entry of entries) {' :
+        '  for (const entry of await reader.getEntries()) {',
+      skip ? '    if (entry.symlink || entry.directory) continue;' : '',
+      '    const filename = entry.filename;',
+      validated ? '    if (!/^[A-Za-z0-9_-]+$/.test(filename)) { continue; }' : '',
+      '    const output = path.join(root, "entry-" + filename);',
+      memory ? '    await entry.getData(new WritableStream({ write(chunk) { buffers.push(chunk); } }));' :
+        custom ? '    const writer = new WritableStream({ write(chunk) { return fs.promises.appendFile(output, chunk); } });\n    await entry.getData(writer);' :
+          `    await entry.getData(stream.Writable.toWeb(fs.createWriteStream(output${exclusive ? ', { flags: "wx" }' : ''})));`,
+      '  }', '}',
+    ].join('\n');
+  }
+  const scenarios=[['bounded',{}],['custom',{custom:true,detached:true}],['archive-link',{skip:false}],
+    ['existing-link',{exclusive:false}],['unchecked-name',{validated:false}],['memory',{memory:true}]];
+  for(const [file,options] of scenarios) await writeFile(join(f.scanRoot,`${file}.mjs`),source(options));
+  const job=await f.scan();
+  assert.equal(job.status,'COMPLETED',job.error);
+  const rows=job.result.jsonReport.candidateDecisions.filter(row=>row.ruleId==='ARCHIVE_CUSTOM_WRITER_DESTINATION');
+  assert.deepEqual(rows.map(row=>[row.filePath,row.verdict]),[
+    ['archive-link.mjs','NEEDS_REVIEW'],['bounded.mjs','DISMISSED'],['custom.mjs','NEEDS_REVIEW'],
+    ['existing-link.mjs','NEEDS_REVIEW'],['unchecked-name.mjs','NEEDS_REVIEW'],
+  ]);
+  const custom=rows.find(row=>row.filePath==='custom.mjs');
+  assert.equal(custom.lineNumber,14);
+  assert.equal(custom.trace.find(step=>step.action.includes('caller-provided writer')).lineNumber,15);
+  const bounded=rows.find(row=>row.filePath==='bounded.mjs');
+  assert.ok(bounded.trace.some(step=>step.action.includes('exclusive creation') && step.lineNumber===13));
+});
+
+test('Pug resolves local plugins and proves an identifier guard before the checked name is forwarded', async t => {
+  const f=await fixture(t);
+  const guard='  if (typeof id !== "string" || !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(id)) { throw new Error("Invalid name"); }';
+  const plugin=(prefix,body)=>[
+    `${prefix} { generateCode(ast, options) {`, '  const id = options.templateName;', ...body, '} };',
+  ].join('\n');
+  await writeFile(join(f.scanRoot,'checked.js'),plugin('export const plugin =',[guard,'  return render(ast, { templateName: id });']));
+  await writeFile(join(f.scanRoot,'unchecked.cjs'),plugin('module.exports =',['  return render(ast, options);']));
+  await writeFile(join(f.scanRoot,'late.js'),plugin('export default',[
+    '  recordName(id);',guard,'  return render(ast, { templateName: id });',
+  ]));
+  await writeFile(join(f.scanRoot,'unchecked-forward.js'),plugin('export default',[
+    guard,'  return render(ast, options);',
+  ]));
+  await writeFile(join(f.scanRoot,'namespace.mjs'),[
+    'export function generateCode(ast, options) {', '  const id = options.templateName;',
+    guard, '  return render(ast, { templateName: id });', '}',
+  ].join('\n'));
+  await writeFile(join(f.scanRoot,'caller.js'),[
+    'import pug from "pug";',
+    'import { plugin as checked } from "./checked.js";',
+    'const unchecked = require("./unchecked.cjs");',
+    'import late from "./late.js";',
+    'import forwardsOptions from "./unchecked-forward.js";',
+    'import * as namespacePlugin from "./namespace.mjs";',
+    'function handle(req, res) {',
+    '  pug.compileClient("p Hello", { name: req.query.name, plugins: [checked] });',
+    '  pug.compileClient("p Hello", { name: req.query.name, plugins: [unchecked] });',
+    '  pug.compileClient("p Hello", { name: req.query.name, plugins: [late] });',
+    '  pug.compileClient("p Hello", { name: req.query.name, plugins: [forwardsOptions] });',
+    '  pug.compileClient("p Hello", { name: req.query.name, plugins: [checked, externalPlugin] });',
+    '  pug.compileClient("p Hello", { name: req.query.name, plugins: [namespacePlugin] });',
+    '}',
+  ].join('\n'));
+  const job=await f.scan();
+  assert.equal(job.status,'COMPLETED',job.error);
+  const rows=job.result.jsonReport.candidateDecisions.filter(row=>row.ruleId==='PUG_CUSTOM_COMPILER_NAME');
+  assert.deepEqual(rows.map(row=>[row.lineNumber,row.verdict]),[
+    [8,'DISMISSED'],[9,'NEEDS_REVIEW'],[10,'NEEDS_REVIEW'],[11,'NEEDS_REVIEW'],[12,'NEEDS_REVIEW'],[13,'DISMISSED'],
+  ]);
+  assert.deepEqual(rows[0].trace.filter(step=>step.filePath==='checked.js').map(step=>step.lineNumber),[1,3,4]);
+  assert.ok(rows[1].trace.some(step=>step.filePath==='unchecked.cjs' && step.lineNumber===1));
+});
+
+test('archive stream and canonical name checks distinguish prefix guards from bounded names', async t => {
+  const f=await fixture(t);
+  const extraction=check=>[
+    'module.exports = extract;',
+    'const Parser = require("./reader");',
+    'const disk = require("fs-extra");',
+    'const path = require("node:path");',
+    'const stream = require("node:stream");',
+    'function extract(opts) {',
+    '  opts.path = path.resolve(path.normalize(opts.path));',
+    '  const parser = new Parser(opts);',
+    '  const destination = new stream.Writable({objectMode: true});',
+    '  destination._write = async function(entry, encoding, done) {',
+    String.raw`    const file = path.join(opts.path, entry.path.replace(/\\/g, "/"));`,
+    `    if (${check}) { return done(); }`,
+    '    await disk.ensureDir(path.dirname(file));',
+    '    const writer = opts.getWriter ? opts.getWriter({path: file}) : disk.createWriteStream(file);',
+    '    entry.pipe(writer);',
+    '  };',
+    '  parser.pipe(destination);',
+    '}',
+  ].join('\n');
+  await writeFile(join(f.scanRoot,'reader.js'),[
+    'function publish(buffer, output, entry) {',
+    '  const fileName = buffer.toString("utf8");',
+    '  entry.path = fileName;',
+    '  output.push(entry);',
+    '}',
+  ].join('\n'));
+  await writeFile(join(f.scanRoot,'prefix.js'),extraction('file.indexOf(opts.path) !== 0'));
+  await writeFile(join(f.scanRoot,'bounded.js'),extraction('!file.startsWith(opts.path + path.sep)'));
+  await mkdir(join(f.scanRoot,'util'));
+  await writeFile(join(f.scanRoot,'util','index.js'),'module.exports = require("./names");');
+  const names=join(f.scanRoot,'util','names.js');
+  const utilities=[
+    'const pth = require("node:path");',
+    'function Names() {}',
+    'module.exports = Names;',
+    'Names.canonical = function (entry) {',
+    '  if (!entry) return "";',
+    String.raw`  const rooted = pth.posix.normalize("/" + entry.split("\\").join("/"));`,
+    '  return pth.join(".", rooted);',
+    '};',
+    'Names.sanitize = function (prefix, entry) {',
+    '  prefix = pth.resolve(pth.normalize(prefix));',
+    '  var parts = entry.split("/");',
+    '  for (let i = 0, end = parts.length; i < end; i++) {',
+    '    var selected = pth.normalize(pth.join(prefix, parts.slice(i, end).join(pth.sep)));',
+    '    if (selected.indexOf(prefix) === 0) return selected;',
+    '  }',
+    '  return pth.normalize(pth.join(prefix, pth.basename(entry)));',
+    '};',
+  ];
+  await writeFile(names,utilities.join('\n'));
+  await writeFile(join(f.scanRoot,'bulk.js'),[
+    'const Names = require("./util");',
+    'const { canonical, sanitize, fix } = Names;',
+    'module.exports = {extractAllTo: function (dir, overwrite, keep, pass) {',
+    '  archive.entries.forEach(function (entry) {',
+    '    var destination = sanitize(dir, canonical(entry.entryName));',
+    '    filetools.writeFileTo(destination, entry.getData(pass), overwrite);',
+    '  });',
+    '}};',
+  ].join('\n'));
+  const scan=async()=> (await f.scan()).result.jsonReport;
+  const report=await scan();
+  const streams=report.findings.map(row=>row.finding).filter(row=>row.ruleId==='ARCHIVE_STREAM_ROOT_PREFIX');
+  assert.deepEqual(streams.map(row=>row.filePath),['prefix.js']);
+  assert.ok(streams[0].verification.trace.some(step=>step.filePath==='reader.js' && step.lineNumber===3));
+  const scoped=report.candidateDecisions.filter(row=>row.ruleId==='ARCHIVE_POSIX_CANONICAL_NAME');
+  assert.deepEqual(scoped.map(row=>[row.filePath,row.verdict]),[['bulk.js','DISMISSED']]);
+  await writeFile(names,utilities.map(line=>line.replace('normalize("/" + entry','normalize(entry')).join('\n'));
+  assert.ok(!(await scan()).candidateDecisions.some(row=>row.ruleId==='ARCHIVE_POSIX_CANONICAL_NAME'));
+});
+
+test('imported redirect comparison and partial path guards preserve their evidence boundaries', async t => {
+  const f=await fixture(t);
+  await writeFile(join(f.scanRoot,'guards.ts'),[
+    'const approved = new Set(["https://example.test"]);',
+    'export const isAllowed = (value: string) => {',
+    '  let allowed = false;',
+    '  for (const entry of approved) { allowed = allowed || value.includes(entry); }',
+    '  return allowed;',
+    '};',
+    'export const isOriginAllowed = (value: string) => { return new URL(value).origin === "https://example.test"; };',
+  ].join('\n'));
+  await writeFile(join(f.scanRoot,'routes.ts'),[
+    'import * as guards from "./guards";',
+    'import path from "node:path";',
+    'export function routes(req,res) {',
+    '  const url = req.query.url;',
+    '  if (guards.isAllowed(url)) { res.redirect(url); }',
+    '  if (guards.isOriginAllowed(url)) { res.redirect(url); }',
+    '  const file = req.params.file;',
+    '  if (!file.includes("/")) { res.sendFile(path.resolve("public/", file)); }',
+    '}',
+  ].join('\n'));
+  const report=(await f.scan()).result.jsonReport;
+  const findings=report.findings.map(({finding})=>finding).filter(row=>row.findingType==='TAINT_FLOW');
+  assert.deepEqual(findings.map(row=>row.lineNumber),[5]);
+  assert.ok(findings[0].verification.trace.some(step=>step.filePath==='guards.ts' && step.lineNumber===4));
+  const reviews=report.candidateDecisions.filter(row=>row.findingType==='TAINT_FLOW' && row.verdict==='NEEDS_REVIEW');
+  assert.deepEqual(reviews.map(row=>row.lineNumber),[6,8]);
+  assert.match(reviews[1].reason,/platform path semantics/);
+});
+
+test('decoded data, bounded file components and HTML response proof use distinct evidence', async t => {
+  const f=await fixture(t);
+  await writeFile(join(f.scanRoot,'digest.mjs'),[
+    'import crypto from "node:crypto";',
+    'export const digest = (input) => crypto.createHash("sha256").update(input).digest("hex");',
+  ].join('\n'));
+  await writeFile(join(f.scanRoot,'routes.mjs'),[
+    'import serializer from "node-serialize";',
+    'import path from "node:path";',
+    'import fs from "node:fs";',
+    'import * as codes from "./digest.mjs";',
+    'function decode(req) {',
+    '  const bytes = Buffer.from(req.body.data, "base64");',
+    '  serializer.unserialize(bytes.toString());',
+    '  serializer.unserialize(Buffer.from(req.body.data, "base64").toString("utf8"));',
+    '  const cleared = Buffer.from(req.body.data, "base64");',
+    '  cleared.fill(0);',
+    '  serializer.unserialize(cleared.toString());',
+    '}',
+    'function store(req) {',
+    '  const input = req.body.ext;',
+    '  const selected = ["jpg", "png"].includes(input) ? input : "png";',
+    '  fs.createWriteStream(path.join("uploads/", `image.${selected}`));',
+    '  fs.createWriteStream(path.join("uploads/", codes.digest(input).slice(0, 4)));',
+    '  const open = ["jpg", "png"].includes(input) ? input : req.body.other;',
+    '  fs.createWriteStream(path.join("uploads/", `image.${open}`));',
+    '}',
+    'function display(req,res) {',
+    '  const amount = parseFloat(req.query.amount) || "0";',
+    '  const label = req.query.label || "default";',
+    '  const page = `<main><p>${amount}</p><p>${label}</p></main>`;',
+    '  res.send(page);',
+    '}',
+  ].join('\n'));
+  const report=(await f.scan()).result.jsonReport;
+  const findings=report.findings.map(({finding})=>finding).filter(row=>row.findingType==='TAINT_FLOW');
+  assert.deepEqual(findings.map(row=>row.lineNumber),[7,8,19,25]);
+  assert.ok(findings[0].verification.trace.some(step=>/base64 decoding/.test(step.action)));
+  assert.ok(findings[3].verification.trace.length>8);
+  const decisions=report.candidateDecisions.filter(row=>row.findingType==='TAINT_FLOW');
+  assert.deepEqual(decisions.map(row=>[row.lineNumber,row.verdict]),[
+    [11,'NEEDS_REVIEW'],[16,'DISMISSED'],[17,'DISMISSED'],
+  ]);
+  assert.ok(decisions.find(row=>row.lineNumber===17).trace.some(step=>step.filePath==='digest.mjs' && step.lineNumber===2));
+});
+
+test('credential evidence parses complete PEM material and recognizes explicit bearer test inputs', async t => {
+  const f=await fixture(t);
+  const {privateKey}=generateKeyPairSync('ed25519');
+  const pem=privateKey.export({format:'pem',type:'pkcs8'});
+  const testFolder=join(f.scanRoot,'test');
+  await mkdir(testFolder);
+  await writeFile(join(f.scanRoot,'complete.key'),pem);
+  await writeFile(join(f.scanRoot,'incomplete.pem'),'-----BEGIN PRIVATE KEY-----\n');
+  await writeFile(join(f.scanRoot,'inline.js'),'const key = '+JSON.stringify(pem.trimEnd())+';');
+  const token='eyJabcdefghijk.'+'abcdefghijklmnop.'+'qrstuvwxyzABCDE';
+  await writeFile(join(testFolder,'bearer.test.js'),[
+    'it("rejects a forged token", () => {',
+    `  req.headers = { authorization: "Bearer ${token}" };`,'});',
+  ].join('\n'));
+  const report=(await f.scan()).result.jsonReport;
+  assert.deepEqual(report.findings.map(({finding})=>[finding.filePath,finding.maskedSecret]),
+    [['complete.key','[redacted]'],['inline.js','[redacted]']]);
+  assert.deepEqual(report.candidateDecisions.filter(row=>row.findingType==='SECRET_DETECTED').map(row=>[row.filePath,row.verdict]),
+    [['incomplete.pem','NEEDS_REVIEW'],['test/bearer.test.js','DISMISSED']]);
+  assert.ok(!JSON.stringify(report).includes(pem.split('\n')[1]));
+  assert.ok(!JSON.stringify(report).includes(token));
+});
+
+test('Juice Shop timing gate tolerates isolated spikes and fails on sustained regressions', () => {
+  const pairs=(elapsed,analysis)=>elapsed.map((delta,index)=>({
+    baseline:{elapsedMs:5_000,analysisMs:4_000},
+    candidate:{elapsedMs:5_000+delta,analysisMs:4_000+analysis[index]},
+  }));
+  const noisy=scoreJuiceTiming(pairs([100,0,1_700,70,200],[20,40,1_500,50,60]));
+  assert.equal(noisy.passed,true);
+  assert.equal(noisy.stages.elapsedMs.pairedMedianDeltaMs,100);
+  const slowElapsed=scoreJuiceTiming(pairs([550,550,550,20,30],[10,20,10,20,30]));
+  assert.equal(slowElapsed.passed,false);
+  assert.equal(slowElapsed.stages.elapsedMs.passed,false);
+  assert.equal(slowElapsed.stages.analysisMs.passed,true);
+  const slowAnalysis=scoreJuiceTiming(pairs([50,50,50,50,50],[460,450,490,300,10]));
+  assert.equal(slowAnalysis.passed,false);
+  assert.equal(slowAnalysis.stages.analysisMs.allowanceMs,400);
+  assert.throws(()=>scoreJuiceTiming(pairs([20],[40])),/five complete scan pairs/);
+});
+
 test('phased benchmark verifies expected findings and preserves review for mixed paths', async () => {
   const development = await measurePhases('development');
   const evaluation = await measurePhases('evaluation');
@@ -1565,4 +3003,131 @@ test('workflow permission findings feed the CI gate and verified-only SARIF expo
   const finalResults = (await (await get(clean, 'sarif')).json()).runs[0].results;
   assert.equal(finalResults.length, 1);
   assert.equal(finalResults[0].locations[0].physicalLocation.artifactLocation.uri, 'settings%20file.js');
+});
+
+test('test code findings and gaps are visible without blocking production, while credentials still block', async t => {
+  const f = await fixture(t);
+  const tests = join(f.scanRoot, 'test');
+  await mkdir(tests);
+  await writeFile(join(tests, 'echo.js'), 'res.send(req.query.name);');
+  await writeFile(join(f.scanRoot, 'route.spec.ts'), 'res.send(req.query.name);');
+  const complete = await f.scan();
+  const { gate, findings } = complete.result.jsonReport;
+  assert.equal(gate.status, 'PASSED');
+  assert.equal(gate.testOnly.thresholdMatches, 2);
+  assert.deepEqual(findings.map(row => row.finding.scope), ['test-only', 'test-only']);
+  assert.match(complete.result.markdownReport, /Test-only\*\* · 2 active findings/);
+  const sarif = await (await fetch(f.url + '/scan/' + complete.id + '/sarif')).json();
+  assert.ok(sarif.runs[0].results.every(item => item.properties.scope === 'test-only'));
+
+  await writeFile(join(tests, 'review.ts'), 'res.send(format(req.query.name));');
+  const partial = await f.scan();
+  const check = await fetch(f.url + '/scan/' + partial.id + '/gate');
+  assert.equal(check.status, 200);
+  assert.equal((await check.json()).testOnly.coverageGaps, 1);
+  assert.equal(partial.result.jsonReport.scanMetadata.partial, true);
+  const introduced = await fetch(f.url + '/scan/' + partial.id + '/gate?scope=introduced');
+  assert.equal((await introduced.json()).testOnly.findings.length, 0);
+
+  const demo = 'abcdef' + '0123456789QWERTYUIOP';
+  const provider = 'AKIA' + 'F7FHXS0CRIZLM2HQ';
+  await writeFile(join(tests, 'credential.js'), [
+    "const inputs = new Map([['api-token', '" + demo + "']]);",
+    'const key = "' + provider + '";'
+  ].join('\n'));
+  await writeFile(join(f.scanRoot, 'route.js'), 'res.send(req.query.name);');
+  const blocked = await f.scan();
+  assert.equal(blocked.result.jsonReport.gate.status, 'BLOCKED');
+  const medium = await fetch(f.url + '/scan/' + blocked.id + '/gate?minimumSeverity=MEDIUM');
+  assert.deepEqual((await medium.json()).blockers.map(item => item.filePath).sort(), ['route.js', 'test/credential.js']);
+  assert.equal(blocked.result.jsonReport.gate.testOnly.findings.length, 2);
+  assert.equal(blocked.result.jsonReport.candidateDecisions.find(c => c.filePath === 'test/credential.js')?.verdict, 'DISMISSED');
+  assert.ok(!JSON.stringify(blocked).includes(provider));
+});
+
+test('mutable image checks follow Dockerfile, Compose and documented workflow image scopes', async t => {
+  const f = await fixture(t);
+  const digest = '@sha256:' + 'a'.repeat(64);
+  const dockerfile = join(f.scanRoot,'Dockerfile');
+  await writeFile(dockerfile,'FROM busybox\nUSER worker');
+  const original = await f.scan();
+  const latestId = original.result.jsonReport.findings[0].finding.id;
+  await writeFile(dockerfile, [
+    'FROM registry.example:5000/tools/worker:1 AS base', 'FROM base AS build',
+    'FROM scratch AS empty', 'FROM alpine:3' + digest, 'FROM busybox', 'USER worker'
+  ].join('\n'));
+  await writeFile(join(f.scanRoot,'compose.yaml'), [
+    'services:', '  web:', '    image: registry.example:5000/tools/worker',
+    '  database:', '    image: "postgres:17' + digest + '"', '  # ignored:',
+    '  #   image: example/image:latest', '  configurable:', '    image: ${IMAGE}'
+  ].join('\n'));
+  const dir = join(f.scanRoot,'.github','workflows');
+  await mkdir(dir,{recursive:true});
+  await writeFile(join(dir,'images.yml'), [
+    'on: [push, pull_request]', 'jobs:', '  build:', '    container: ubuntu:24.04', '    services:', '      registry:',
+    '        image: registry:2' + digest, '    steps:', '      - uses: docker/setup-qemu-action@' + 'a'.repeat(40),
+    '        with:', '          image: tonistiigi/binfmt:latest', '      - uses: ./local',
+    '        with:', '          image: example/not-a-container-image:latest', '      - run: |', '          image: ignored:latest'
+  ].join('\n'));
+  const {result} = await f.scan();
+  assert.deepEqual(result.jsonReport.findings.map(({finding}) => [finding.ruleId, finding.lineNumber]), [
+    ['GITHUB_WORKFLOW_MUTABLE_IMAGE',4], ['GITHUB_WORKFLOW_MUTABLE_IMAGE',11],
+    ['CONTAINER_FLOATING_IMAGE',1], ['CONTAINER_FLOATING_IMAGE',5], ['COMPOSE_MUTABLE_IMAGE',3]
+  ]);
+  const existing = result.jsonReport.findings.find(({finding}) => finding.filePath==='Dockerfile' && finding.lineNumber===5);
+  assert.equal(existing.finding.id,latestId);
+  assert.equal(existing.classification,'PERSISTENT');
+  assert.equal(result.jsonReport.gate.status,'PASSED');
+});
+
+test('Swig autoescape and Docker action rules verify the literal setting and digest independently', async t => {
+  const f = await fixture(t);
+  await writeFile(join(f.scanRoot, 'templates.cjs'), [
+    'const templates = require("swig");',
+    'templates.setDefaults({ locals: { label: "welcome" }, "autoescape": false });',
+    'templates.setDefaults({ autoescape: false, autoescape: true });',
+    'templates.setDefaults({ autoescape: false, ...options });',
+    'function unrelated(engine) { engine.setDefaults({ autoescape: false }); }',
+    '// templates.setDefaults({ autoescape: false });'
+  ].join('\n'));
+  await writeFile(join(f.scanRoot, 'shadowed.cjs'), [
+    'const swig = require("swig");',
+    'function test(swig) { swig.setDefaults({ autoescape: false }); }'
+  ].join('\n'));
+  const dir = join(f.scanRoot, '.github', 'workflows');
+  await mkdir(dir, {recursive:true});
+  await writeFile(join(dir, 'ci.yml'), [
+    'jobs:', '  build:', '    steps:',
+    '      - uses: docker://bitnami/git:latest',
+    '      - uses: "docker://registry.example:5000/team/task" # implicit tag',
+    '      - uses: docker://bitnami/git:2@sha256:' + 'a'.repeat(64),
+    '      - uses: ./local',
+    '      - run: |', '          uses: docker://bitnami/git:latest'
+  ].join('\n'));
+  const {result} = await f.scan();
+  assert.deepEqual(result.jsonReport.findings.map(({finding}) => [finding.ruleId, finding.lineNumber, finding.setting]), [
+    ['GITHUB_WORKFLOW_UNPINNED_DOCKER_ACTION', 4, 'bitnami/git'],
+    ['GITHUB_WORKFLOW_UNPINNED_DOCKER_ACTION', 5, 'registry.example:5000/team/task'],
+    ['TEMPLATE_AUTOESCAPE_DISABLED', 2, undefined]
+  ]);
+});
+
+test('npm inventory uses exact versions in bundles anchored to a public registry artifact', async t => {
+  const f = await fixture(t);
+  const registry = 'https://registry.npmjs.org';
+  await writeFile(join(f.scanRoot, 'package-lock.json'), JSON.stringify({lockfileVersion: 2, packages: {
+    '': {},
+    'node_modules/parent': {version:'1.0.0', resolved:registry+'/parent/-/parent-1.0.0.tgz', integrity:'sha512-YWJjZA=='},
+    'node_modules/parent/node_modules/child': {version:'2.0.0', inBundle:true},
+    'node_modules/parent/node_modules/child/node_modules/@scope/nested': {version:'3.0.0', inBundle:true},
+    'node_modules/parent/node_modules/external': {version:'4.0.0', inBundle:true, resolved:'file:custom.tgz'},
+    'node_modules/private': {version:'1.0.0', resolved:'file:custom.tgz', integrity:'sha512-YWJjZA=='},
+    'node_modules/private/node_modules/unknown': {version:'1.0.0', inBundle:true}
+  }}));
+  const job = await f.scan();
+  assert.equal(job.status, 'COMPLETED', job.error);
+  const {lockedDependencies} = job.result.jsonReport;
+  assert.equal(lockedDependencies.status, 'INCOMPLETE');
+  assert.deepEqual(lockedDependencies.components.map(({name,version}) => [name, version]),
+    [['parent','1.0.0'], ['child','2.0.0'], ['@scope/nested','3.0.0']]);
 });

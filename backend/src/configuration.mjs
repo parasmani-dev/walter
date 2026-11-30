@@ -1,17 +1,21 @@
 import { decide } from './verification.mjs';
-import { unpinnedReferences } from './workflows.mjs';
+import { inspectWorkflowImages, unpinnedReferences } from './workflows.mjs';
+import { inspectMutableImage } from './infrastructure.mjs';
 
 const reportRule = (id, description, richSolution, severity = 'MEDIUM') => ({ id, description, richSolution, severity });
 const tls = reportRule('NPM_TLS_DISABLED', 'npm certificate verification is disabled.', 'Set strict-ssl=true and configure a trusted CA if needed.', 'HIGH');
 const nodeTls = reportRule('NODE_TLS_DISABLED', 'Node.js certificate verification is disabled.', 'Remove the override and configure a trusted CA if needed.', 'HIGH');
 const debug = reportRule('PRODUCTION_DEBUG', 'Debug mode is enabled in a production dotenv configuration.', 'Disable application debug mode in production.');
 const rootUser = reportRule('CONTAINER_ROOT_USER', 'The final Docker stage explicitly selects the root user.', 'Use a non-root runtime user and review file permissions.');
-const floatingImage = reportRule('CONTAINER_FLOATING_IMAGE', 'The base image uses a mutable latest tag.', 'Choose a versioned image or pin its digest.', 'LOW');
 const invalidManifest = reportRule('INVALID_PACKAGE_MANIFEST', 'The npm manifest has invalid JSON or an invalid dependency declaration.', 'Correct package.json and run the package manager validation.');
 const workflowWrite = reportRule('GITHUB_WORKFLOW_WRITE_ALL', 'This workflow requests broad write access for its GitHub token.',
   'Declare only the permissions the workflow needs and set any necessary write permissions on the specific jobs that use them.', 'HIGH');
 const workflowPin = reportRule('GITHUB_WORKFLOW_UNPINNED_REFERENCE', 'A workflow dependency uses a mutable Git reference.',
   'Review the dependency and pin it to a full commit SHA. Step actions can also use a GitHub Actions dependency lockfile.');
+const dockerActionPin = reportRule('GITHUB_WORKFLOW_UNPINNED_DOCKER_ACTION', 'A workflow action references a Docker image without a SHA-256 digest.',
+  'Review the image and pin its published SHA-256 digest.');
+const templateAutoescape = reportRule('TEMPLATE_AUTOESCAPE_DISABLED', 'Swig template autoescaping is disabled.',
+  'Enable automatic HTML escaping for templates that render untrusted input.', 'HIGH');
 
 const name = path => path.split('/').at(-1).toLowerCase();
 const dockerfile = path => /^(?:dockerfile|containerfile)(?:\.[\w.-]+)?$/.test(name(path));
@@ -19,6 +23,69 @@ const dotenv = path => /^\.env(?:\.[\w.-]+)?$/.test(name(path));
 const githubWorkflow = path => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(path);
 export const isConfiguration = path => name(path) === '.npmrc' || name(path) === 'package.json' ||
   dockerfile(path) || dotenv(path) || githubWorkflow(path);
+
+function disabledAutoescape(tokens, start) {
+  const word = index => tokens[index]?.word;
+  if (word(start) !== '{') return;
+  let property = start + 1, disabled;
+  const closing = new Map([['(', ')'], ['[', ']'], ['{', '}']]);
+  for (let end = property; end < Math.min(tokens.length, start + 256);) {
+    if (word(end) === '}') return word(end+1) === ')' ? disabled : undefined;
+    const key = word(property);
+    if (!/^(?:[A-Za-z_$][\w$]*|"[\w$-]+"|'[\w$-]+')$/.test(key) || word(property+1) !== ':') return;
+    end = property + 2;
+    const stack = [];
+    while (end < Math.min(tokens.length, start + 256)) {
+      const part = word(end);
+      if (!stack.length && [',', '}'].includes(part)) break;
+      if (closing.has(part)) stack.push(closing.get(part));
+      else if ([')', ']', '}'].includes(part) && stack.pop() !== part) return;
+      end++;
+    }
+    if (end === property + 2) return;
+    if (/^(?:autoescape|"autoescape"|'autoescape')$/.test(key))
+      disabled = end === property + 3 && word(property+2) === 'false' ? tokens[property].line : undefined;
+    if (word(end) === ',') end++;
+    property = end;
+  }
+}
+
+export function inspectTemplateConfiguration(tokens, emit) {
+  const word = index => tokens[index]?.word;
+  const imports = new Map(), references = new Map();
+  for (const [i, {word: value}] of tokens.entries()) {
+    if (/^['"]swig(?:-templates)?['"]$/.test(value)) {
+      if (word(i-1) === '(' && word(i-2) === 'require' && word(i-3) === '=' &&
+          word(i-5) === 'const' && word(i+1) === ')' &&
+          ([';', undefined].includes(word(i+2)) || tokens[i+2].line > tokens[i+1].line))
+        imports.set(word(i-4), i-4);
+      if (word(i-1) === 'from' && (word(i-3) === 'import' ||
+          (word(i-3) === 'as' && word(i-4) === '*' && word(i-5) === 'import')))
+        imports.set(word(i-2), i-2);
+    }
+    if (/^[A-Za-z_$][\w$]*$/.test(value) && !['.', '?.'].includes(word(i-1))) {
+      if (!references.has(value)) references.set(value, []);
+      references.get(value).push(i);
+    }
+  }
+  for (const [binding, declaration] of imports) {
+    if (word(declaration-1) === 'const' &&
+        !(references.get('require') ?? []).every(i => word(i+1) === '(' && word(i-1) !== 'function')) continue;
+    const uses = (references.get(binding) ?? []).filter(i => i !== declaration);
+    if (!uses.every(i => word(i+1) === '.' && word(i+3) === '(')) continue;
+    for (const i of uses) {
+      if (word(i+2) !== 'setDefaults') continue;
+      const lineNumber = disabledAutoescape(tokens, i+4);
+      if (!lineNumber) continue;
+      const verification = decide(function* () {
+        yield { action: 'Identify the Swig module binding', lineNumber: tokens[declaration].line };
+        yield { action: 'Read the literal autoescape setting passed to Swig', lineNumber };
+        return ['VERIFIED', 'The Swig defaults call explicitly sets autoescape to false.'];
+      }());
+      finding(templateAutoescape, lineNumber, verification, emit);
+    }
+  }
+}
 const npmTlsLine = /^(\s*strict-ssl\s*=\s*)false(\s*)$/i;
 const npmTlsSetting = /^\s*strict-ssl\s*=/i;
 const singleLineEnv = /^\s*(?:#[^\n]*|(?:export\s+)?[A-Za-z_][\w]*\s*=\s*(?:"(?:\\.|[^"\\])*"|'[^']*'|[^"'#]*)(?:\s*#[^\n]*)?\s*)?$/;
@@ -119,16 +186,30 @@ export function inspectConfiguration(file, emit, { lockPresent = false, lock = n
       if (/^\s*FROM\s/i.test(line)) lastUser = -1;
       if (/^\s*USER\s/i.test(line)) lastUser = index;
       if (!from) continue;
-      const image = from[1], imageName = image.split('/').at(-1).toLowerCase();
-      if (!/[$@]/.test(image) && imageName !== 'scratch' && !aliases.has(image.toLowerCase()) &&
-          (!imageName.includes(':') || imageName.endsWith(':latest'))) verify(floatingImage, index, base, 'Check the base image tag');
+      const image = from[1];
+      if (!aliases.has(image.toLowerCase())) {
+        const name = image.split('/').at(-1).toLowerCase();
+        const legacyReference = !name.includes(':') || name.endsWith(':latest');
+        // Keep the existing finding IDs for latest while tracking versioned bases separately.
+        const target = legacyReference ? undefined : image.slice(0, image.lastIndexOf(':'));
+        inspectMutableImage(image, emit, 'CONTAINER_FLOATING_IMAGE', index+1, target);
+      }
       if (from[2]) aliases.add(from[2].toLowerCase());
     }
     if (root.test(lines[lastUser])) verify(rootUser, lastUser, root, 'Check the final stage runtime user');
   }
   if (githubWorkflow(file.path)) {
     const rootLines = file.text.replace(/^\uFEFF/, '').split('\n');
-    for (const { target, ref, lineNumber, reusable } of unpinnedReferences(rootLines)) {
+    inspectWorkflowImages(file.text, emit);
+    for (const { target, ref, lineNumber, reusable, docker } of unpinnedReferences(rootLines)) {
+      if (docker) {
+        const verification = decide(function* () {
+          yield { action: 'Check the Docker image reference used by the workflow step', lineNumber };
+          return ['VERIFIED', 'The Docker action image reference lacks a full SHA-256 digest.'];
+        }());
+        finding(dockerActionPin, lineNumber, verification, emit, { setting: target });
+        continue;
+      }
       const lockIssue = !reusable && lock?.check(file.path, target, ref);
       if (!reusable && lock && !lockIssue) continue;
       const verification = decide(function* () {

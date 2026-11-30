@@ -4,7 +4,7 @@ import { ruleVersion } from './verification.mjs';
 
 export const advisoryRule = 'DEPENDENCY_ADVISORY';
 const endpoint = 'https://api.osv.dev/v1/querybatch';
-const maxVersions = 1_000;
+const maxVersions = 2_000;
 const maxFindings = 2_000;
 const maxDetails = 16;
 const advisoryIdPattern = /^[a-z0-9][a-z0-9._-]{0,159}$/i;
@@ -106,7 +106,7 @@ async function enrichFindings(findings, fetchOsv) {
   return { detailsRead, distinctAdvisories: grouped.size };
 }
 
-export async function checkAdvisories(inspected, fetchOsv = fetch) {
+export async function checkAdvisories(inspected, fetchOsv = fetch, onProgress) {
   const locked = inspected.lockedDependencies;
   const issues = new Map(locked.issues.map(({ filePath, reasons }) => [filePath, new Set(reasons)]));
   function gap(path, reason) {
@@ -119,10 +119,12 @@ export async function checkAdvisories(inspected, fetchOsv = fetch) {
     ({ query: { package: { name, ecosystem: 'npm' }, version }, paths, ids: new Set() }));
 
   let checked = 0, failed = false;
+  const progress = phase => onProgress?.({ phase, checkedVersions: checked, selectedVersions: candidates.length });
+  progress('versions');
   const signal = AbortSignal.timeout(12_000);
-  try {
-    for (let i = 0; i < candidates.length; i += 100) {
-      let pending = candidates.slice(i, i + 100).map(candidate => ({ candidate }));
+  async function checkBatch(batch) {
+    let pending = batch.map(candidate => ({ candidate }));
+    try {
       for (let page = 0; page < 3 && pending.length; page++) {
         const results = await query(fetchOsv, pending.map(({ candidate, token }) =>
           token ? { ...candidate.query, page_token: token } : candidate.query), signal);
@@ -134,11 +136,20 @@ export async function checkAdvisories(inspected, fetchOsv = fetch) {
           checked++;
           return [];
         });
+        progress('versions');
       }
-    }
-  } catch { failed = true; }
+    } catch { failed = true; }
+  }
+  const batchSize = 100, concurrentBatches = 3;
+  for (let i = 0; i < candidates.length && !signal.aborted; i += batchSize * concurrentBatches) {
+    const batches = [];
+    for (let start = i; start < Math.min(candidates.length, i + batchSize * concurrentBatches); start += batchSize)
+      batches.push(checkBatch(candidates.slice(start, start + batchSize)));
+    await Promise.all(batches);
+  }
 
   const added = [];
+  const patchedBases = new Set((locked.patches ?? []).map(({filePath,name,version}) => JSON.stringify([filePath,name,version])));
   for (const item of candidates) {
     if (!item.checked) for (const path of item.paths) gap(path, 'Some advisory lookups did not finish.');
     for (const path of item.paths) {
@@ -148,10 +159,14 @@ export async function checkAdvisories(inspected, fetchOsv = fetch) {
           break;
         }
         const { package: { name: packageName }, version: packageVersion } = item.query;
+        const patched = patchedBases.has(JSON.stringify([path,packageName,packageVersion]));
         const evidence = [packageName, packageVersion, advisoryId];
         const id = locationId(path, advisoryRule, evidence, 0);
-        const verification = { verdict: 'VERIFIED', ruleVersion, reason: 'OSV reported an advisory for this locked version.',
-          trace: [{ action: 'Read exact npm ecosystem package version from the lockfile' }, { action: 'Match package and version against OSV' }] };
+        const verification = { verdict: 'VERIFIED', ruleVersion,
+          reason: patched ? 'OSV matched the registry base version. The effect of the Yarn compatibility patch requires review.' :
+            'OSV reported an advisory for this locked version.',
+          trace: [{ action: patched ? 'Verify the Yarn patch locator against the exact registry base' :
+            'Read exact npm ecosystem package version from the lockfile' }, { action: 'Match package and version against OSV' }] };
         const finding = { id, filePath: path, findingType: advisoryRule, severity: 'UNKNOWN', packageName, packageVersion,
           advisoryId, description: packageName + ' ' + packageVersion + ' matches ' + advisoryId + '.',
           richSolution: 'Review the advisory and test a supported version before updating the lockfile.', verification };
@@ -167,6 +182,7 @@ export async function checkAdvisories(inspected, fetchOsv = fetch) {
       gaps: reasons ? [{ rule: advisoryRule, reasons: [...reasons] }] : [] });
   }
   const status = failed && !checked ? 'UNAVAILABLE' : issues.size ? 'PARTIAL' : locked.status === 'NO_LOCKFILE' ? 'NO_LOCKFILE' : 'COMPLETE';
+  if (added.length) progress('details');
   const details = await enrichFindings(added, fetchOsv);
   inspected.advisories = { status, checkedVersions: checked, selectedVersions: candidates.length, matches: added.length, ...details };
 }

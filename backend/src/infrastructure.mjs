@@ -5,6 +5,18 @@ const composePath = /(?:^|\/)(?:docker-)?compose(?:[.-][\w.-]+)?\.ya?ml$/i;
 const containerFields = new Set(['containers', 'initContainers', 'ephemeralContainers']);
 const workloads = new Set(['Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet']);
 const yaml = /\.ya?ml$/i;
+const imageName = /^(?:[a-z\d][a-z\d.-]*(?::\d{1,5})?\/)?(?:[a-z\d]+(?:[._-]+[a-z\d]+)*\/)*[a-z\d]+(?:[._-]+[a-z\d]+)*(?::[\w][\w.-]{0,127})?$/;
+
+export function inspectMutableImage(value, emit, ruleId, lineNumber, setting) {
+  if (value.length > 255 || value === 'scratch' || !imageName.test(value)) return;
+  const description = 'A container image uses a mutable tag.';
+  const verification = decide(function* () {
+    yield { action: 'Read the literal container image reference in its declared scope', lineNumber };
+    return ['VERIFIED', 'The image uses an explicit tag or the implicit latest tag.'];
+  }());
+  emit(setting ? [ruleId, setting] : [ruleId], { findingType:'CONFIGURATION', ruleId, severity:'LOW',
+    lineNumber, setting, description, richSolution:'Pin the image to a reviewed digest and update it through normal review.' }, verification);
+}
 
 function podPath(entries) {
   const kind = entries.find(entry => entry.path.length === 1 && entry.path[0] === 'kind')?.value;
@@ -22,7 +34,7 @@ export function inspectInfrastructure(file, emit, gap) {
   const recognized = compose || /^(?:\uFEFF)?(?:apiVersion|'apiVersion'|"apiVersion")[ \t]*:/m.test(file.text);
   if (!recognized) return false;
   let inspected = compose;
-  for (const {entries, unsupported} of blockDocuments(file.text)) {
+  for (const {entries, unsupported} of blockDocuments(file.text, {inlineCollections:compose})) {
     const pod = compose ? null : podPath(entries);
     if (!compose && !pod) continue;
     inspected = true;
@@ -31,6 +43,8 @@ export function inspectInfrastructure(file, emit, gap) {
       const composeService = compose && path.length === 3 && path[0] === 'services' && typeof path[1] === 'string';
       const kubernetesContainer = pod && path.length === pod.length + 4 && pod.every((part,index) => path[index] === part) &&
         containerFields.has(path[pod.length]) && Number.isInteger(path[pod.length+1]) && path.at(-2) === 'securityContext';
+      if (composeService && path.at(-1) === 'image' && !unsupported)
+        inspectMutableImage(entry.value, emit, 'COMPOSE_MUTABLE_IMAGE', entry.line, path.join('.'));
       if ((!composeService && !kubernetesContainer) || path.at(-1) !== 'privileged') continue;
       const explicit = /^(?:true|True|TRUE)$/.test(entry.raw);
       const knownFalse = /^(?:false|False|FALSE)$/.test(entry.raw);

@@ -20,7 +20,7 @@ function document() {
 
 // Index locations in ordinary block mappings and sequences. Advanced YAML
 // constructs are deliberately outside this source-based check.
-export function blockDocuments(text, { generatedLock = false } = {}) {
+export function blockDocuments(text, { generatedLock = false, inlineCollections = generatedLock } = {}) {
   const documents = [document()];
   const keyPattern = generatedLock ? generatedMapping : mapping;
   let current = documents[0], parents = [], seen = new Set(), opaqueIndent = null;
@@ -67,7 +67,7 @@ export function blockDocuments(text, { generatedLock = false } = {}) {
     add(path, value, index + 1);
     if (value.raw === '') parents.push({ path, indent, items: 0 });
     if (blockScalar.test(value.raw)) opaqueIndent = indent;
-    const inline = generatedLock && /^(?:\{.*\}|\[.*\])$/.test(value.raw);
+    const inline = inlineCollections && /^(?:\{.*\}|\[.*\])$/.test(value.raw);
     if (value.multiline || /^\s*(?:[&*!]|<<)/.test(value.raw) ||
         (/^[\[{]/.test(value.raw) && !inline && !/^(?:\[\]|\{\})$/.test(value.raw))) {
       current.unsupported = true;

@@ -1,4 +1,4 @@
-import { open, realpath, readdir } from 'node:fs/promises';
+import { open, realpath, readdir, readlink } from 'node:fs/promises';
 import { join, relative, resolve, isAbsolute, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { Readable } from 'node:stream';
@@ -11,7 +11,7 @@ const excluded = new Set(['.git', 'node_modules', 'dist', 'build', '.next', 'out
 const lockfiles = new Set([...dependencyLockfiles, 'bun.lock', 'bun.lockb']);
 const isExcluded = path => path.split('/').some(part => excluded.has(part));
 const isText = name => !lockfiles.has(name.split('/').at(-1)) && !name.endsWith('.min.js') &&
-  (/\.(?:[cm]?[jt]sx?|json|ya?ml|env|ini|conf|toml|properties|pem|key|sh|py|rb|php|java|go|rs|txt|md|html|css|xml|sql)$/i.test(name) ||
+  (/\.(?:[cm]?[jt]sx?|json|ya?ml|env|ini|conf|toml|properties|pem|key|sh|py|rb|php|java|go|rs|txt|md|html|ejs|pug|css|xml|sql)$/i.test(name) ||
    /(?:^|\/)(?:\.env(?:\..+)?|\.npmrc|\.yarnrc|(?:Dockerfile|Containerfile)(?:\.[\w.-]+)?|Makefile|README|LICENSE|CHANGELOG)$/i.test(name));
 
 export class InputError extends Error {
@@ -53,15 +53,21 @@ function collector() {
   const files = [];
   const dependencyLocks = [];
   const paths = new Set();
+  const symbolicLinks = new Map();
   const unread = [];
   let total = 0, lockTotal = 0;
   const dependencyLock = path => dependencyLockfiles.has(path.split('/').at(-1));
   return {
-    files, unread, dependencyLocks,
+    files, unread, dependencyLocks, symbolicLinks,
+    link(path,target) {
+      if (paths.has(path) || symbolicLinks.has(path)) throw new InputError('Duplicate repository path.');
+      symbolicLinks.set(path,createHash('sha256').update(target).digest('hex'));
+      if (paths.size+symbolicLinks.size>5000) throw tooLarge();
+    },
     add(path, size) {
-      if (paths.has(path)) throw new InputError('Duplicate repository path.');
+      if (paths.has(path) || symbolicLinks.has(path)) throw new InputError('Duplicate repository path.');
       paths.add(path);
-      if (paths.size > 5000) throw tooLarge();
+      if (paths.size+symbolicLinks.size > 5000) throw tooLarge();
       if (path === actionsLockPath) {
         if (size <= 2 * MiB) return true;
         unread.push(path);
@@ -106,7 +112,8 @@ async function localSnapshot(input, config) {
     for (const item of await readdir(current, { withFileTypes: true })) {
       const path = prefix + item.name;
       const absolute = join(current, item.name);
-      if (excluded.has(item.name) || item.isSymbolicLink() || inside(dataDir, absolute)) continue;
+      if (excluded.has(item.name) || inside(dataDir, absolute)) continue;
+      if (item.isSymbolicLink()) { snapshot.link(path,await readlink(absolute)); continue; }
       if (item.isDirectory()) await walk(absolute, path + '/');
       if (item.isFile()) {
         const handle = await open(absolute, 'r');
@@ -141,7 +148,7 @@ function paxFields(bytes) {
       throw new InputError('Invalid repository archive metadata.');
     const entry = bytes.toString('utf8', space + 1, offset + size - 1);
     const equals = entry.indexOf('=');
-    if (equals > 0 && ['path', 'comment'].includes(entry.slice(0, equals))) fields[entry.slice(0, equals)] = entry.slice(equals + 1);
+    if (equals > 0 && ['path', 'linkpath', 'comment'].includes(entry.slice(0, equals))) fields[entry.slice(0, equals)] = entry.slice(equals + 1);
     offset += size;
   }
   return fields;
@@ -150,7 +157,7 @@ function paxFields(bytes) {
 function archiveSnapshot(buffer, url, includeProject) {
   const snapshot = collector();
   const project = includeProject ? new Map() : undefined;
-  let nextPath, commitSha, offset = 0, ended = false;
+  let nextPath, nextLinkPath, commitSha, offset = 0, ended = false;
   while (offset + 512 <= buffer.length) {
     const h = buffer.subarray(offset, offset + 512);
     if (h.every(b => b === 0)) { ended = true; break; }
@@ -162,17 +169,20 @@ function archiveSnapshot(buffer, url, includeProject) {
     const type = field(156, 1);
     if (type === 'g' || type === 'x') {
       const fields = paxFields(bytes);
-      if (type === 'x') nextPath = fields.path;
+      if (type === 'x') { nextPath = fields.path; nextLinkPath = fields.linkpath; }
       if (/^[\da-f]{40,64}$/i.test(fields.comment ?? '')) commitSha = fields.comment;
       continue;
     }
     const full = nextPath ?? [field(345, 155), field(0, 100)].filter(Boolean).join('/');
+    const linkPath = nextLinkPath ?? field(157,100);
     nextPath = undefined;
-    if (type === '5' || (!project && type !== '0' && type !== '')) continue;
-    if (type !== '0' && type !== '') throw new InputError('Upgrade tests require an archive of regular files.');
+    nextLinkPath = undefined;
+    if (type === '5' || (!project && !['0','','2'].includes(type))) continue;
+    if (project && type !== '0' && type !== '') throw new InputError('Upgrade tests require an archive of regular files.');
     const parts = full.split('/');
     if (parts.length < 2 || parts.some(p => !p || p === '.' || p === '..') || /[\\\x00-\x1f]/.test(full)) throw new InputError('Invalid archive path.');
     const path = parts.slice(1).join('/');
+    if (type==='2') { if (!isExcluded(path)) snapshot.link(path,linkPath); continue; }
     if (project) {
       const mode = parseInt(field(100, 8).trim(), 8);
       if (project.has(path) || project.size >= 3000 || isExcluded(path) || !Number.isInteger(mode))
@@ -227,6 +237,8 @@ export async function readSource(input, config, commit) {
   source.dependencyLocks.sort(comparePaths);
   const hash = createHash('sha256');
   for (const file of [...source.files, ...source.dependencyLocks]) hash.update(file.path).update('\0').update(file.text).update('\0');
+  for (const path of [...source.symbolicLinks.keys()].sort())
+    hash.update('\0symlink\0').update(path).update('\0').update(source.symbolicLinks.get(path)).update('\0');
   source.snapshotId = hash.digest('hex');
   return source;
 }

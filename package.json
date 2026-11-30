@@ -10,6 +10,8 @@
     "start": "node backend/src/index.mjs",
     "start:local": "node backend/src/index.mjs --local",
     "build": "node scripts/build.mjs",
+    "benchmark": "node backend/test/benchmark.mjs",
+    "benchmark:juice": "node backend/test/juice-timing.mjs",
     "test": "node --test backend/test/walter.test.mjs"
   }
 }

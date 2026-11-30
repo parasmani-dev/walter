@@ -1,0 +1,20 @@
+[
+  {
+    "id": "nodegoat",
+    "repo": "owasp/nodegoat",
+    "sha": "c5cb68a7084e4ae7dcc60e6a98768720a81841e8",
+    "filePath": "app/routes/index.js",
+    "line": 72,
+    "category": "open redirect",
+    "reason": "The registered /learn route passes req.query.url directly to res.redirect without a destination check."
+  },
+  {
+    "id": "dvws",
+    "repo": "snoopysecurity/dvws-node",
+    "sha": "4221c04f132960a0ccca4bf5aa5f3a9f53172778",
+    "filePath": "src/controllers/users.js",
+    "line": 138,
+    "category": "open redirect",
+    "reason": "The logout route passes its redirect parameter to res.redirect with a fixed scheme and no host restriction."
+  }
+]

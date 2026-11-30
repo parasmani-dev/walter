@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#14141a">
+  <meta name="theme-color" content="#141319">
   <title>Walter · Repository security</title>
   <link rel="icon" href="/logo.png">
   <link rel="stylesheet" href="/style.css">
@@ -31,21 +31,105 @@
         <button class="primary" type="submit">Start scan <span aria-hidden="true">→</span></button>
       </form>
     </section>
-    <section id="progress" hidden><h1>Scan in progress</h1><p id="activity" role="status">Queuing scan…</p><progress aria-label="Scan in progress"></progress></section>
+    <section id="progress" hidden aria-labelledby="scan-title">
+      <div class="scan-panel">
+        <div class="scan-header">
+          <div><h1 id="scan-title" tabindex="-1">Analyzing repository</h1><p id="scan-repository"></p></div>
+          <span class="scan-clock" id="scan-elapsed" aria-label="Elapsed time"></span>
+        </div>
+        <div class="scan-current">
+          <span class="scan-indicator" aria-hidden="true"><i></i></span>
+          <div id="scan-status" role="status"><p id="activity">Queuing scan…</p><p id="scan-detail"></p></div>
+        </div>
+        <div id="scan-bar" class="scan-bar" role="progressbar" aria-label="Scan stages completed" aria-valuemin="0"></div>
+        <p id="scan-stage-count" class="meta"></p>
+        <ol id="scan-stages" class="scan-stages" aria-label="Backend stages"></ol>
+      </div>
+    </section>
     <section id="error-panel" hidden><h1>Scan interrupted</h1><p id="problem" role="alert"></p><button class="again">Back to scan</button></section>
     <section id="results" hidden>
-      <div class="report-heading"><div><h1 tabindex="-1">Scan report</h1><p id="repository-info"></p></div><div class="actions"><button id="print">Print</button><button class="again primary">New scan</button></div></div>
-      <div id="overview" class="overview"></div>
-      <section class="panel"><h2>Findings</h2><div id="findings"></div></section>
+      <div class="report-heading">
+        <div class="report-title"><h1 id="repository-title" tabindex="-1">Scan report</h1><p id="repository-info"></p></div>
+        <div class="actions">
+          <button class="again" type="button">New scan</button>
+          <button id="save-md" class="primary" type="button">Download summary</button>
+          <details class="export-menu">
+            <summary class="button">More exports</summary>
+            <div class="export-options">
+              <button id="save-detailed" type="button">Detailed Markdown</button>
+              <button id="save-json" type="button">JSON report</button>
+              <a id="save-sarif" class="button" download="walter-report.sarif" hidden>SARIF report</a>
+              <a id="save-sbom" class="button" download="walter-bom.cdx.json">CycloneDX SBOM</a>
+              <button id="print" type="button">Print</button>
+            </div>
+          </details>
+        </div>
+      </div>
+
+      <div class="summary-grid">
+        <section class="panel summary-panel" aria-labelledby="gate-title">
+          <div class="section-heading"><h2 id="gate-title">Release gate</h2><span id="gate-status" class="pill"></span></div>
+          <p id="gate-summary" class="gate-value"></p>
+          <p id="gate-reason" class="meta"></p>
+          <p id="test-gate-summary" class="meta"></p>
+        </section>
+        <section class="panel summary-panel" aria-labelledby="severity-title">
+          <div class="section-heading"><h2 id="severity-title">Active findings</h2><span id="affected-files" class="meta"></span></div>
+          <div id="severity-bar" class="severity-bar" aria-hidden="true"></div>
+          <div id="severity-counts" class="severity-counts"></div>
+        </section>
+      </div>
+      <div id="overview" class="overview" aria-label="Scan metrics"></div>
+      <nav class="report-nav" aria-label="Report sections"><a href="#tree-title">Repository tree</a><a href="#findings-title">Findings</a></nav>
+      <div class="report-grid">
+        <section class="panel tree-panel" aria-labelledby="tree-title">
+          <div class="section-heading"><h2 id="tree-title" tabindex="-1">Repository structure</h2></div>
+          <p id="tree-summary" class="meta"></p>
+          <div id="tree" class="tree"></div>
+        </section>
+        <section class="panel findings-panel" aria-labelledby="findings-title">
+          <div id="priorities" class="priority-section">
+            <div class="section-heading"><h2>Top priorities</h2><span id="priority-count" class="meta"></span></div>
+            <div id="priority-list" class="priority-list"></div>
+          </div>
+          <div class="section-heading"><h2 id="findings-title" tabindex="-1">Findings</h2><a class="meta" href="#measurement-title">How Walter measures findings</a></div>
+          <p id="findings-count" class="meta" role="status"></p>
+          <div class="finding-filters">
+            <label><span class="sr-only">Search findings</span><input id="findings-search" type="search" placeholder="Search packages, files, and findings"></label>
+            <label><span class="sr-only">Finding status</span><select id="findings-filter">
+              <option value="active">Active findings</option><option value="blockers">Gate blockers</option>
+              <option value="tests">Test-only</option><option value="resolved">Resolved</option><option value="all">All findings</option>
+            </select></label>
+          </div>
+          <div id="file-filter" class="file-filter" hidden><span id="selected-file"></span><button type="button" id="clear-file">Clear file</button></div>
+          <div id="findings"></div>
+          <button id="more-findings" class="more-findings" type="button" hidden>Show more findings</button>
+        </section>
+      </div>
+
       <details id="git-history-panel" class="panel" hidden><summary>Git history credential scan</summary><p id="git-history-status"></p><div id="git-history-findings"></div></details>
-      <section id="review-panel" class="panel" hidden><h2>Needs review</h2><div id="review"></div></section>
+      <details id="review-panel" class="panel" hidden><summary>Needs review <span id="review-count" class="meta"></span></summary><div id="review"></div></details>
       <details id="dismissed-panel" class="panel" hidden><summary>Dismissed candidates</summary><div id="dismissed"></div></details>
       <details class="panel"><summary>Scan coverage</summary><p id="coverage-summary"></p><p id="branch-protection" hidden></p><ul id="coverage"></ul></details>
       <details class="panel"><summary>Dependency inventory</summary><p id="locked-inventory"></p><ul id="locked-issues" hidden></ul><p id="advisory-status"></p><ul id="inventory"></ul></details>
       <details class="panel"><summary>Score history</summary><ol id="trend"></ol></details>
-      <details class="panel"><summary>Repository files</summary><pre id="tree"></pre></details>
-      <p id="validation"></p>
-      <div class="actions"><button id="save-json">Download JSON</button><button id="save-md">Download Markdown</button><a id="save-sarif" class="button" download="walter-report.sarif" hidden>Download SARIF</a><a id="save-sbom" class="button" download="walter-bom.cdx.json">Download CycloneDX SBOM</a></div>
+      <section class="panel measurement-panel" aria-labelledby="measurement-title">
+        <h2 id="measurement-title" tabindex="-1">How Walter measures findings</h2>
+        <dl class="evidence-guide">
+          <div><dt>Verified</dt><dd>Walter can show the rule evidence for this snapshot. An OSV match confirms an exact package version is listed by an advisory. A credential finding confirms a matching literal.</dd></div>
+          <div><dt>Needs review</dt><dd>Walter found a candidate but could not finish proving it. The evidence shows where the check stopped.</dd></div>
+          <div><dt>Dismissed</dt><dd>The observed evidence ruled out that candidate within the check’s scope.</dd></div>
+          <div><dt>Coverage</dt><dd>Records missing inputs, unsupported patterns, and incomplete checks. A gap leaves that part of the scan unresolved.</dd></div>
+          <div><dt>Severity and score</dt><dd>Severity estimates impact. The score weights active findings by impact and counts new or returning findings more heavily.</dd></div>
+          <div><dt>Benchmark accuracy</dt><dd>Precision asks how many flagged cases were correct. Recall asks how many known issues Walter found. Both are measured against labeled examples.</dd></div>
+        </dl>
+        <p class="meta">Verdicts describe evidence. Walter has no calibrated probability for an individual finding or its runtime impact.</p>
+        <div id="scan-performance" hidden>
+          <h3>Time by backend stage</h3>
+          <p id="scan-totals" class="meta"></p>
+          <ul id="scan-timings" class="scan-timings"></ul>
+        </div>
+      </section>
     </section>
   </main>
   <dialog id="draft-dialog" aria-labelledby="draft-title">

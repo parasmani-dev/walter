@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { normalizeInput, readSource, InputError } from './source.mjs';
 import { analyzeSnapshot } from './scan-worker.mjs';
-import { buildReport, lastScannedRevision } from './report.mjs';
+import { buildReport, fileTree, lastScannedRevision } from './report.mjs';
 import { createRemediation, RemediationError } from './remediation.mjs';
 import { checkAdvisories } from './advisories.mjs';
 import { evaluateGate, toSarif } from './quality.mjs';
@@ -22,20 +22,22 @@ const assets = new Map([
   ['/style.css', ['style.css', 'text/css; charset=utf-8']], ['/logo.png', ['public/logo.png', 'image/png']]
 ]);
 
-function fileTree(paths) {
-  const tree = [], folders = new Set();
-  for (const path of [...paths].sort()) {
-    const parts = path.split('/');
-    let prefix = '';
-    parts.forEach((name, depth) => {
-      prefix += '/' + name;
-      const type = depth === parts.length - 1 ? 'file' : 'folder';
-      if (type === 'folder' && folders.has(prefix)) return;
-      if (type === 'folder') folders.add(prefix);
-      tree.push({ name, depth, type });
-    });
-  }
-  return tree;
+function scanStages(input, config) {
+  const dependenciesOnly = input.mode === 'dependencies';
+  const remote = Boolean(input.repositoryUrl);
+  return [
+    ['source', 'Read repository', remote ? 'Fetch the GitHub snapshot and inventory its files.' : 'Read the local snapshot and inventory its files.', true],
+    ['analysis', dependenciesOnly ? 'Inspect dependencies' : 'Analyze code and configuration',
+      dependenciesOnly ? 'Read manifests and inventory exact lockfile versions.' :
+        'Inspect source, configuration and lockfiles in the local analysis worker.', true],
+    ['branch', 'Check branch protection', 'Verify the reported GitHub branch settings against the scanned commit.',
+      remote && !dependenciesOnly && config.branchProtection, !remote || dependenciesOnly ? 'Outside this scan mode' : 'Disabled'],
+    ['advisories', 'Match dependency advisories', 'Look up exact locked versions in OSV.', config.advisoryLookup, 'OSV lookup disabled'],
+    ['history', 'Check Git history', 'Read added lines for credential evidence and redact detected values.',
+      Boolean(input.historyDepth), 'Optional history scan not selected'],
+    ['report', 'Save the report', 'Validate evidence, compare past findings and save the report.', true]
+  ].map(([id, title, description, enabled, skipReason]) =>
+    enabled ? {id, title, description, state:'pending'} : {id, title, description, state:'skipped', skipReason});
 }
 
 async function bodyJson(request) {
@@ -75,7 +77,9 @@ export function createWalter(options = {}) {
   const jobs = new Map();
   let queued = 0, tail = Promise.resolve();
   function enqueue(input, watchedCommit) {
-    const job = { id: randomUUID(), ...input, ...(watchedCommit ? {watchedCommit} : {}), status: 'PENDING', progress: 'Queued' };
+    const queuedAt = performance.now();
+    const pipeline = { stages: scanStages(input, config) };
+    const job = { id: randomUUID(), ...input, ...(watchedCommit ? {watchedCommit} : {}), status: 'PENDING', progress: 'Queued', pipeline };
     // Only completed jobs can be evicted. In-flight work is limited at admission.
     for (const [id, old] of jobs) {
       if (jobs.size < 24) break;
@@ -85,28 +89,51 @@ export function createWalter(options = {}) {
     jobs.set(job.id, job);
     queued++;
     tail = tail.then(async () => {
+      const started = performance.now();
+      pipeline.queueMs = Math.round(started - queuedAt);
+      job.status = 'RUNNING';
+      let stage, stageStarted;
+      function begin(id, progress) {
+        stage = pipeline.stages.find(item => item.id === id);
+        stageStarted = performance.now();
+        stage.state = 'running';
+        job.progress = progress;
+      }
+      function finish(metrics, state = 'complete') {
+        stage.state = state;
+        stage.durationMs = Math.round(performance.now() - stageStarted);
+        if (metrics) stage.metrics = metrics;
+        stage = null;
+      }
       try {
-        job.status = 'RUNNING';
-        job.progress = 'Reading repository';
+        begin('source', 'Reading repository');
         const source = await readSource(input, config, watchedCommit);
         job.fileTree = fileTree(source.paths);
-        job.progress = 'Checking source, configuration and dependencies';
+        finish({ files: source.paths.size, textFiles: source.files.length });
+        begin('analysis', input.mode === 'dependencies' ? 'Inspecting manifests and lockfiles' : 'Checking source, configuration and dependencies');
         const inspected = await analyzeSnapshot({ files: source.files, paths: source.paths, unread: source.unread,
-          dependencyLocks: source.dependencyLocks }, input.mode);
-        if (config.branchProtection && input.repositoryUrl && input.mode !== 'dependencies') {
-          job.progress = 'Checking GitHub default branch protection';
+          dependencyLocks: source.dependencyLocks, hasSymlinks:source.symbolicLinks.size>0 }, input.mode);
+        finish({ findings: inspected.findings.length, lockedVersions: inspected.lockedDependencies.components.length });
+        if (pipeline.stages.find(item => item.id === 'branch').state === 'pending') {
+          begin('branch', 'Checking GitHub default branch protection');
           await checkBranchProtection(source, inspected, config.fetchBranchMetadata);
+          finish({ outcome: inspected.branchProtection.status });
         }
         if (config.advisoryLookup) {
-          job.progress = 'Checking locked package versions for published advisories';
-          await checkAdvisories(inspected, config.fetchOsv);
+          begin('advisories', 'Checking locked package versions for published advisories');
+          await checkAdvisories(inspected, config.fetchOsv, metrics => { stage.metrics = metrics; });
+          const { status, checkedVersions, selectedVersions, matches } = inspected.advisories;
+          finish({ outcome: status, checkedVersions, selectedVersions, matches });
         }
         if (input.historyDepth) {
-          job.progress = 'Checking added lines in Git history';
+          begin('history', 'Checking added lines in Git history');
           inspected.gitHistory = await scanGitHistory(source, input.historyDepth, config.fetchCommitHistory);
+          finish({ outcome: inspected.gitHistory.status, commits: inspected.gitHistory.commits.length });
         }
-        job.progress = 'Validating findings and comparing scan history';
-        job.result = await buildReport(source, input.mode, inspected, config.dataDir);
+        begin('report', 'Validating findings and comparing scan history');
+        job.result = await buildReport(source, input.mode, inspected, config.dataDir, {
+          tree: job.fileTree, durationMs: Math.round(performance.now() - started)
+        });
         const fixTargets = new Map(source.files.filter(file => ['.npmrc', '.env.production'].includes(file.path))
           .map(file => [file.path, file.text]));
         job.fixPreviews = Object.fromEntries(job.result.jsonReport.findings.flatMap(({ finding, classification }) => {
@@ -123,13 +150,19 @@ export function createWalter(options = {}) {
             eligibleUpgrade(finding, manifest, lock));
           job.upgrades = Object.fromEntries(candidates.map(({finding}) => [finding.id, {status:'AVAILABLE'}]));
         }
+        finish({ findings: job.result.jsonReport.findingsSummary.totalFindings,
+          coverageGaps: job.result.jsonReport.summary.coverageGaps });
         job.status = 'COMPLETED';
         job.progress = 'Done';
       } catch (error) {
+        if (stage) finish(undefined, 'failed');
         job.status = 'FAILED';
         job.errorType = error instanceof InputError ? error.code : 'GENERIC_ERROR';
         job.error = error.message;
-      } finally { queued--; }
+      } finally {
+        pipeline.elapsedMs = Math.round(performance.now() - started);
+        queued--;
+      }
     });
     return job.id;
   }
